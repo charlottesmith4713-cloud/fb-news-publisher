@@ -32,7 +32,7 @@
   ✅ hash-based dedup
   ✅ urljoin للروابط النسبية
 
-📁 ملف DB: /tmp/news_cache_v25.db (قابل للتعديل عبر NEWS_DB_PATH)
+📁 ملف DB: news_cache.db بجانب السكربت (قابل للتعديل عبر NEWS_DB_PATH)
 
 🚀 طرق التشغيل:
   python publisher_v25.py                    # حلقة لا نهائية (VPS/PythonAnywhere)
@@ -54,6 +54,7 @@ import argparse
 import traceback
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from typing import Optional, Dict, List, Tuple
 from urllib.parse import urljoin
 
@@ -400,7 +401,25 @@ IMAGE_HEADERS = {
 # =====================================================
 # الإعدادات العامة
 # =====================================================
-DB_PATH = os.environ.get('NEWS_DB_PATH', '/tmp/news_cache_v25.db')
+def _env_int(name: str, default: int) -> int:
+    """قراءة رقم صحيح من متغير بيئة مع قيمة افتراضية."""
+    try:
+        return int(os.environ.get(name, '').strip() or default)
+    except ValueError:
+        return default
+
+
+# قاعدة البيانات بجانب السكربت (لا تُمسح مع /tmp عند إعادة التشغيل)
+DB_PATH = os.environ.get(
+    'NEWS_DB_PATH',
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), 'news_cache.db'),
+)
+# إصدار Facebook Graph API (v18.0 القديم أُوقف - قابل للتعديل عبر FB_GRAPH_VERSION)
+FB_GRAPH_VERSION = os.environ.get('FB_GRAPH_VERSION', 'v23.0').strip()
+# أقل فترة بين منشورين في الحلقة المستمرة (افتراضي 5 دقائق) لتجنب تقييد فيسبوك
+MIN_POST_INTERVAL_SECONDS = _env_int('MIN_POST_INTERVAL_SECONDS', 300)
+# الانتظار بين المنشورات داخل دورة --once
+ONCE_POST_GAP_SECONDS = _env_int('ONCE_POST_GAP_SECONDS', 30)
 MAX_RETRIES_PER_NEWS = 3              # محاولات قبل التخلي عن الخبر
 MAX_DB_INIT_ATTEMPTS = 5              # محاولات تهيئة قاعدة البيانات
 REQUIRE_IMAGE = True                  # v26: نشر الأخبار التي لها صورة فقط
@@ -428,6 +447,16 @@ def _signal_handler(signum, _frame):
         sig_name = str(signum)
     logger.info(f"⛔ استلام إشارة {sig_name}، الإيقاف اللطيف بعد الدورة الحالية...")
     _shutdown_requested = True
+
+
+def _interruptible_sleep(seconds: float) -> None:
+    """انتظار يتوقف فوراً عند طلب الإيقاف."""
+    end_wait = time.time() + seconds
+    while not _shutdown_requested:
+        remaining = end_wait - time.time()
+        if remaining <= 0:
+            break
+        time.sleep(min(1.0, remaining))
 
 
 # =====================================================
@@ -731,7 +760,7 @@ def fetch_news() -> List[Dict]:
                     all_news.extend(items)
                 except Exception as e:
                     logger.debug(f"فشل {futures[future]}: {e}")
-        except TimeoutError:
+        except FuturesTimeoutError:
             logger.warning(f"⏱️ timeout عام في fetch_news ({overall_timeout}s)")
         except Exception as e:
             logger.warning(f"خطأ غير متوقع في fetch_news: {e}")
@@ -1158,7 +1187,7 @@ def post_to_facebook(news: Dict, page_key: str) -> bool:
             img_bytes.seek(0)
 
             resp = requests.post(
-                f'https://graph.facebook.com/v18.0/{page_id}/photos',
+                f'https://graph.facebook.com/{FB_GRAPH_VERSION}/{page_id}/photos',
                 files={'source': ('post.jpg', img_bytes, 'image/jpeg')},
                 data={'caption': news['title'], 'access_token': token},
                 timeout=FB_POST_TIMEOUT,
@@ -1166,7 +1195,7 @@ def post_to_facebook(news: Dict, page_key: str) -> bool:
         else:
             # fallback: نص فقط
             resp = requests.post(
-                f'https://graph.facebook.com/v18.0/{page_id}/feed',
+                f'https://graph.facebook.com/{FB_GRAPH_VERSION}/{page_id}/feed',
                 data={'message': news['title'], 'access_token': token},
                 timeout=FB_POST_TIMEOUT,
             )
@@ -1217,7 +1246,7 @@ def post_to_all_pages(news: Dict) -> List[str]:
                         posted.append(result)
                 except Exception as e:
                     logger.debug(f"خطأ في future.result: {e}")
-        except TimeoutError:
+        except FuturesTimeoutError:
             logger.warning("⏱️ timeout في post_to_all_pages")
         except Exception as e:
             logger.warning(f"خطأ غير متوقع في post_to_all_pages: {e}")
@@ -1338,6 +1367,10 @@ def _once_mode(max_posts: int, active_pages: List[str]) -> int:
     for i in range(max_posts):
         if _shutdown_requested:
             break
+        if i > 0 and ONCE_POST_GAP_SECONDS > 0:
+            _interruptible_sleep(ONCE_POST_GAP_SECONDS)
+            if _shutdown_requested:
+                break
 
         unposted = get_unposted()
         if not unposted:
@@ -1399,6 +1432,7 @@ def _continuous_mode(active_pages: List[str]) -> int:
     cleanup_counter = 0
     post_count = 0
     start_time = time.time()
+    last_post_time = 0.0
 
     while not _shutdown_requested:
         try:
@@ -1421,10 +1455,12 @@ def _continuous_mode(active_pages: List[str]) -> int:
                 except Exception as e:
                     logger.warning(f"خطأ في جلب الأخبار: {e}")
 
-            # نشر
+            # نشر (مع احترام أقل فترة بين المنشورات)
             try:
-                unposted = get_unposted()
+                can_post = time.time() - last_post_time >= MIN_POST_INTERVAL_SECONDS
+                unposted = get_unposted() if can_post else None
                 if unposted:
+                    last_post_time = time.time()
                     title_short = unposted['title'][:50]
                     attempt_num = unposted['retry_count'] + 1
                     logger.info(f"📝 نشر: {title_short}... (محاولة {attempt_num})")
@@ -1444,7 +1480,7 @@ def _continuous_mode(active_pages: List[str]) -> int:
                             )
                         else:
                             logger.info(f"🔄 سيُعاد لاحقاً (محاولة {new_retry})")
-                else:
+                elif can_post:
                     logger.debug("⏳ لا توجد أخبار جديدة")
             except Exception as e:
                 logger.warning(f"خطأ في دورة النشر: {e}")
@@ -1467,9 +1503,7 @@ def _continuous_mode(active_pages: List[str]) -> int:
             elapsed = time.time() - loop_start
             wait = max(0.0, LOOP_DELAY_SECONDS - elapsed)
             if wait > 0:
-                end_wait = time.time() + wait
-                while time.time() < end_wait and not _shutdown_requested:
-                    time.sleep(min(1.0, end_wait - time.time()))
+                _interruptible_sleep(wait)
 
         except Exception as e:
             logger.error(f"خطأ غير متوقع في الحلقة: {e}")
