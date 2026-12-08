@@ -331,48 +331,42 @@ PAGES_CONFIG: Dict[str, Dict] = {
 # =====================================================
 # مصادر الأخبار والكلمات المفتاحية
 # =====================================================
-NEWS_SOURCES: Tuple[str, ...] = (
+IRAQI_SOURCES: Tuple[str, ...] = (
     # ============================================
     # المصادر العراقية الرئيسية (18 مصدر)
     # ============================================
-    'https://www.alsumaria.tv/rss',                # السومرية
-    'https://www.shafaq.com/ar/rss.xml',           # شفق نيوز
+    'https://www.alsumaria.tv/Rss/iraq-latest-news/ar',  # السومرية - أخبار العراق
     'https://www.rudaw.net/arabic/rss',            # رووداو
     'https://www.ina.iq/rss.xml',                  # INA - وكالة الأنباء العراقية
-    'https://www.ina.iq/rss_feed.xml',             # INA - رابط احتياطي
-    'https://www.mawazin.net/rss',                 # موازين نيوز
-    'http://non14.net/services/rss',               # نون نيوز
     'https://kitabat.com/feed/',                   # كتابات
     'https://aliraqnews.com/feed/',                # شبكة أخبار العراق
     'https://almasalah.com/rss/',                  # المسلة
     'https://www.sotaliraq.com/feed/',             # صوت العراق
     'https://www.iraq-businessnews.com/feed/',     # Iraq Business News
-    'https://imn.iq/ar/feed/',                     # شبكة الإعلام العراقي
     'https://www.iraqakhbar.com/feed/',            # أخبار العراق
     'https://iraqpaper.com/feed/',                 # جريدة العراق الإخبارية
-    'https://www.faceiraq.org/feed/',              # موسوعة العراق
-    'https://ninanews.com/feed',                   # النينا
     'https://www.al-furatnews.com/feed/',          # الفرات نيوز
+)
 
-    # ============================================
-    # المصادر الإقليمية والعربية (15 مصدر)
-    # ============================================
-    'https://www.aljazeera.net/rss/all.xml',                            # الجزيرة
+# المصادر الإقليمية: يُشترط ذكر العراق في العنوان نفسه (وليس الملخص فقط)
+# حتى لا تُنشر أخبار دول أخرى ذُكر فيها العراق عَرَضاً
+REGIONAL_SOURCES: Tuple[str, ...] = (
+    'https://www.aljazeera.net/aljazeerarss/a7c186be-1baa-4bd4-9d80-a84db769f779/73d0e1b4-532f-45ef-b135-bfdff8b8cab9',  # الجزيرة
     'https://feeds.bbci.co.uk/arabic/rss.xml',                          # BBC العربية
     'https://arabic.rt.com/rss/',                                       # RT العربية
     'https://www.alarabiya.net/.mrss/ar.xml',                           # العربية (الحدث)
     'https://www.alarabiya.net/.mrss/ar/aswaq.xml',                     # العربية - أسواق
     'https://www.alarabiya.net/.mrss/ar/arab-and-world/iraq.xml',       # العربية - العراق
-    'https://www.skynewsarabia.com/web/feeds/rss/middle-east.xml',      # سكاي نيوز عربية
+    'https://www.skynewsarabia.com/rss',                                # سكاي نيوز عربية
     'https://www.france24.com/ar/rss',                                  # France 24 عربي
     'https://rss.dw.com/rdf/rss-ar-all',                                # DW عربي
-    'https://al-ain.com/rss',                                           # العين الإخبارية
     'https://arabic.cnn.com/api/v1/rss/middle-east/rss.xml',            # CNN عربي - الشرق الأوسط
     'https://arabic.cnn.com/api/v1/rss/world/rss.xml',                  # CNN عربي - العالم
     'https://aawsat.com/feed',                                          # الشرق الأوسط
-    'https://www.eremnews.com/feed',                                    # إرم نيوز
     'https://24.ae/feed',                                               # 24 الإماراتية
 )
+
+NEWS_SOURCES: Tuple[str, ...] = IRAQI_SOURCES + REGIONAL_SOURCES
 
 IRAQ_KEYWORDS: Tuple[str, ...] = (
     'العراق', 'عراق', 'بغداد', 'البصرة', 'الموصل', 'أربيل', 'كركوك',
@@ -538,8 +532,8 @@ def save_news(title: str, url: str, image_url: str = '') -> bool:
     """
     if not title or len(title) < 10:
         return False
-    # v26: نتجاهل الأخبار بدون صورة
-    if REQUIRE_IMAGE and not image_url:
+    # الأخبار بدون صورة في RSS تُحفظ إذا لها رابط: الصورة تُجلب لاحقاً من صفحة الخبر
+    if REQUIRE_IMAGE and not image_url and not url:
         return False
     h = _title_hash(title)
     if not h:
@@ -560,23 +554,35 @@ def save_news(title: str, url: str, image_url: str = '') -> bool:
         return False
 
 
+def _find_article_image(article_url: str) -> str:
+    """جلب صورة الخبر من صفحته (og:image / twitter:image) عند غيابها من RSS."""
+    if not article_url:
+        return ''
+    try:
+        resp = requests.get(article_url, timeout=REQUEST_TIMEOUT, headers=REQUEST_HEADERS)
+        if resp.status_code != 200:
+            return ''
+        soup = BeautifulSoup(resp.content, 'html.parser')
+        for attrs in ({'property': 'og:image'}, {'name': 'og:image'},
+                      {'name': 'twitter:image'}, {'property': 'twitter:image'}):
+            tag = soup.find('meta', attrs=attrs)
+            if tag and tag.get('content'):
+                return _normalize_image_url(tag['content'], article_url)
+    except Exception as e:
+        logger.debug(f"خطأ في _find_article_image({article_url}): {e}")
+    return ''
+
+
 def get_unposted() -> Optional[Dict]:
     """جلب أول خبر لم يُنشر (ولم يتجاوز عدد المحاولات).
 
-    منذ v26: لا يجلب الأخبار بدون صورة (REQUIRE_IMAGE=True).
+    مع REQUIRE_IMAGE: الخبر بدون صورة تُبحث صورته في صفحته؛
+    إن لم توجد يُتخطّى نهائياً ويُجرَّب الخبر التالي.
     """
     try:
         conn = sqlite3.connect(DB_PATH)
         c = conn.cursor()
-        if REQUIRE_IMAGE:
-            c.execute('''
-                SELECT id, title, url, image_url, retry_count
-                FROM news
-                WHERE posted=0 AND retry_count < ? AND image_url IS NOT NULL AND image_url != ''
-                ORDER BY id ASC
-                LIMIT 1
-            ''', (MAX_RETRIES_PER_NEWS,))
-        else:
+        for _ in range(15):  # حد أقصى لمحاولات إيجاد خبر بصورة في المرة الواحدة
             c.execute('''
                 SELECT id, title, url, image_url, retry_count
                 FROM news
@@ -584,16 +590,34 @@ def get_unposted() -> Optional[Dict]:
                 ORDER BY id ASC
                 LIMIT 1
             ''', (MAX_RETRIES_PER_NEWS,))
-        row = c.fetchone()
-        conn.close()
-        if row:
-            return {
+            row = c.fetchone()
+            if not row:
+                break
+            news = {
                 'id': row[0],
                 'title': row[1],
                 'url': row[2] or '',
                 'image_url': row[3] or '',
                 'retry_count': row[4],
             }
+            if news['image_url'] or not REQUIRE_IMAGE:
+                conn.close()
+                return news
+
+            image_url = _find_article_image(news['url'])
+            if image_url:
+                c.execute('UPDATE news SET image_url=? WHERE id=?', (image_url, news['id']))
+                conn.commit()
+                conn.close()
+                news['image_url'] = image_url
+                return news
+
+            # لا صورة: تخطٍّ نهائي
+            c.execute('UPDATE news SET retry_count=? WHERE id=?',
+                      (MAX_RETRIES_PER_NEWS, news['id']))
+            conn.commit()
+            logger.debug(f"تخطي خبر بدون صورة: {news['title'][:50]}")
+        conn.close()
     except sqlite3.Error as e:
         logger.warning(f"خطأ في get_unposted: {e}")
     return None
@@ -725,7 +749,10 @@ def _fetch_from_source(source: str) -> List[Dict]:
                 if not title or len(title) < 10:
                     continue
                 summary = entry.get('summary', '')
-                if not is_iraq_news(title + ' ' + summary):
+                if source in REGIONAL_SOURCES:
+                    if not is_iraq_news(title):
+                        continue
+                elif not is_iraq_news(title + ' ' + summary):
                     continue
                 image_url = extract_image(entry, source)
                 news_items.append({
@@ -831,6 +858,16 @@ def fast_gradient(
     return ImageOps.colorize(grad, start_color, end_color)
 
 
+def _ink_origin(draw, text: str, font, cx: float, cy: float) -> Tuple[int, int]:
+    """نقطة رسم النص بحيث يتوسّط شكله المرئي فعلياً حول (cx, cy).
+
+    textbbox يعيد إزاحة أعلى الحروف عن نقطة الرسم؛ تجاهلها كان يُنزل النص
+    عن مكانه (نص الشارة والشعار كانا يخرجان من إطارهما).
+    """
+    l, t, r, b = draw.textbbox((0, 0), text, font=font)
+    return int(round(cx - (l + r) / 2)), int(round(cy - (t + b) / 2))
+
+
 def _draw_breaking_news_badge(draw, x: int, y: int, font, accent_color: tuple) -> int:
     """شارة 'خبر عاجل' احترافية مع نقطة بث مباشر.
 
@@ -878,9 +915,9 @@ def _draw_breaking_news_badge(draw, x: int, y: int, font, accent_color: tuple) -
     )
 
     # النص
-    text_x = x + padding_x - 5
-    text_y = y + (h - th) // 2 - 4
-    draw.text((text_x, text_y), text_ar, font=font, fill=(255, 255, 255))
+    text_cx = x + padding_x + tw / 2
+    draw.text(_ink_origin(draw, text_ar, font, text_cx, y + h / 2),
+              text_ar, font=font, fill=(255, 255, 255))
 
     return w
 
@@ -904,21 +941,13 @@ def _draw_page_logo(draw, cx: int, cy: int, radius: int, page_config: Dict, font
 
     # حرف الشعار
     letter_ar = ar(p.get('logo_letter', p['name'][0] if p.get('name') else ''))
-    bbox = draw.textbbox((0, 0), letter_ar, font=font)
-    tw = bbox[2] - bbox[0]
-    th = bbox[3] - bbox[1]
+    lx, ly = _ink_origin(draw, letter_ar, font, cx, cy)
 
     # ظل دقيق
     for dx, dy in [(-1, -1), (1, 1)]:
-        draw.text(
-            (cx - tw // 2 + dx, cy - th // 2 + dy - 4),
-            letter_ar, font=font, fill=p['glow'],
-        )
+        draw.text((lx + dx, ly + dy), letter_ar, font=font, fill=p['glow'])
     # الحرف الرئيسي
-    draw.text(
-        (cx - tw // 2, cy - th // 2 - 4),
-        letter_ar, font=font, fill=p['bar_text'],
-    )
+    draw.text((lx, ly), letter_ar, font=font, fill=p['bar_text'])
 
 
 def _draw_calendar_icon(draw, x: int, y: int, size: int, color: tuple) -> None:
@@ -1130,8 +1159,8 @@ def create_post_image(
 
         # نص التاريخ
         date_x = cal_x + cal_size + 12
-        date_y = H - BAR // 2 - date_h // 2 - 6
-        draw.text((date_x, date_y), date_str, font=font_date, fill=p['bar_text'])
+        _, date_y = _ink_origin(draw, date_str, font_date, 0, H - BAR / 2)
+        draw.text((date_x - bbox[0], date_y), date_str, font=font_date, fill=p['bar_text'])
 
         # اسم الصفحة (يمين) مع توهج
         page_name_ar = ar(p['name'])
@@ -1139,8 +1168,7 @@ def create_post_image(
         pn_w = bbox[2] - bbox[0]
         pn_h = bbox[3] - bbox[1]
 
-        pn_x = W - 50 - pn_w
-        pn_y = H - BAR // 2 - pn_h // 2 - 6
+        pn_x, pn_y = _ink_origin(draw, page_name_ar, font_page, W - 50 - pn_w / 2, H - BAR / 2)
 
         # توهج
         for dx, dy in [(-2, -2), (2, -2), (-2, 2), (2, 2)]:
@@ -1152,7 +1180,7 @@ def create_post_image(
 
         # خط مزخرف صغير بجانب الاسم
         draw.line(
-            [(pn_x - 25, H - BAR // 2), (pn_x - 8, H - BAR // 2)],
+            [(W - 50 - pn_w - 25, H - BAR // 2), (W - 50 - pn_w - 8, H - BAR // 2)],
             fill=p['deco_color'], width=2
         )
 
@@ -1367,15 +1395,15 @@ def _once_mode(max_posts: int, active_pages: List[str]) -> int:
     for i in range(max_posts):
         if _shutdown_requested:
             break
-        if i > 0 and ONCE_POST_GAP_SECONDS > 0:
-            _interruptible_sleep(ONCE_POST_GAP_SECONDS)
-            if _shutdown_requested:
-                break
-
         unposted = get_unposted()
         if not unposted:
             logger.info("✓ لا توجد أخبار جديدة للنشر")
             break
+
+        if post_count > 0 and ONCE_POST_GAP_SECONDS > 0:
+            _interruptible_sleep(ONCE_POST_GAP_SECONDS)
+            if _shutdown_requested:
+                break
 
         title_short = unposted['title'][:50]
         attempt_num = unposted['retry_count'] + 1
