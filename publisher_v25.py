@@ -810,11 +810,26 @@ def is_policy_safe(news: Dict) -> bool:
     return not _UNSAFE_PATTERN.search(text)
 
 
+_SOURCE_NAMES = {
+    'alsumaria.tv': 'السومرية', 'ina.iq': 'وكالة الأنباء العراقية', 'rudaw.net': 'رووداو',
+    'aljazeera.net': 'الجزيرة نت', 'skynewsarabia.com': 'سكاي نيوز عربية', 'dw.com': 'DW عربية',
+    'bbc.com': 'بي بي سي عربي', 'bbc.co.uk': 'بي بي سي عربي', 'bbci.co.uk': 'بي بي سي عربي',
+    'alarabiya.net': 'العربية', 'cnn.com': 'سي إن إن بالعربية', 'rt.com': 'آر تي عربي',
+    'france24.com': 'فرانس 24', 'aawsat.com': 'الشرق الأوسط', 'al-furatnews.com': 'الفرات نيوز',
+    'aliraqnews.com': 'العراق نيوز', 'almasalah.com': 'المسلة', 'iraqakhbar.com': 'أخبار العراق',
+    'iraqpaper.com': 'الصحيفة العراقية', 'kitabat.com': 'كتابات', 'sotaliraq.com': 'صوت العراق',
+    'iraq-businessnews.com': 'أخبار الأعمال العراقية', '24.ae': '24 الإماراتي',
+}
+
+
 def source_name(url: str) -> str:
-    """اسم المصدر من الرابط (للإسناد في نص المنشور)."""
+    """اسم المصدر بالعربي (بلا رابط: الروابط في النص تقلل الوصول)."""
     host = urlparse(url or '').netloc.lower()
-    host = re.sub(r'^(www\.|m\.|ar\.|arabic\.)', '', host)
-    return host
+    for dom, name in _SOURCE_NAMES.items():
+        if host == dom or host.endswith('.' + dom):
+            return name
+    host = re.sub(r'^(www\.|m\.|ar\.|arabic\.|rss\.|feeds\.)', '', host)
+    return host.split('.')[0] if host else ''   # بلا نقطة حتى لا يتحول لرابط
 
 
 _AI_SCHEMA = {
@@ -1020,6 +1035,27 @@ def build_caption(news: Dict, page_config: Dict) -> str:
         parts.append(f"📰 المصدر: {src}")
     parts.append(' '.join(tags))
     return '\n\n'.join(parts)
+
+
+def build_reel_caption(news: Dict, page_config: Dict) -> str:
+    """وصف الريل: قصير (أقل من 400 حرف كما ينصح فيسبوك) = هوك + عنوان + وسوم، بلا روابط."""
+    ai_data = news.get('ai') or {}
+    hook = (ai_data.get('hook') or make_hook(news)).strip()
+    hook = re.sub(r'(،\s*)?(اسمعوه( للآخر)?|ركزوا ويانا|وهاي التفاصيل|لا تفوته)!?$', '', hook).strip(' ،')
+    title = display_title(news)
+    tags = ['#العراق', '#أخبار_العراق']
+    for kw in HASHTAG_KEYWORDS:
+        if kw in title and len(tags) < 4:
+            tags.append('#' + kw.replace(' ', '_'))
+    if page_config.get('name'):
+        tags.append('#' + page_config['name'].replace(' ', '_'))
+    tags.append('#ريلز')
+    src = source_name(news.get('url', ''))
+    text = f"{hook} 👇\n{title}" + (f"\n📰 {src}" if src else '')
+    room = 395 - len(' '.join(tags)) - 2
+    if len(text) > room:
+        text = text[:room].rsplit(' ', 1)[0] + '…'
+    return text + '\n\n' + ' '.join(tags)
 
 
 def is_iraq_news(text: str) -> bool:
@@ -2029,14 +2065,56 @@ def _tts(text: str, out_path: str) -> bool:
         logger.warning("⚠️ مكتبة edge-tts غير مثبتة، سيكون الريل بلا صوت")
         return False
     try:
-        asyncio.run(asyncio.wait_for(
-            edge_tts.Communicate(text, REEL_VOICE, rate=REEL_VOICE_RATE,
-                                 pitch=REEL_VOICE_PITCH, volume=REEL_VOICE_VOLUME
-                                 ).save(out_path), timeout=90))
+        cues: List[Tuple[float, float, str]] = []
+
+        async def _run():
+            comm = edge_tts.Communicate(text, REEL_VOICE, rate=REEL_VOICE_RATE,
+                                        pitch=REEL_VOICE_PITCH, volume=REEL_VOICE_VOLUME,
+                                        boundary='SentenceBoundary')
+            with open(out_path, 'wb') as f:
+                async for chunk in comm.stream():
+                    if chunk['type'] == 'audio':
+                        f.write(chunk['data'])
+                    elif chunk['type'] in ('SentenceBoundary', 'WordBoundary'):
+                        st = chunk['offset'] / 1e7
+                        cues.append((st, st + chunk['duration'] / 1e7, chunk['text']))
+
+        asyncio.run(asyncio.wait_for(_run(), timeout=90))
+        _tts.last_cues = cues
         return os.path.exists(out_path) and os.path.getsize(out_path) > 1000
     except Exception as e:
         logger.warning(f"⚠️ فشل توليد الصوت ({REEL_VOICE}): {e}")
         return False
+
+
+_tts.last_cues = []
+
+
+def _srt_time(t: float) -> str:
+    t = max(0.0, t)
+    h, rem = divmod(int(t * 1000), 3600000)
+    m, rem = divmod(rem, 60000)
+    sec, ms = divmod(rem, 1000)
+    return f"{h:02d}:{m:02d}:{sec:02d},{ms:03d}"
+
+
+def build_srt(cues: List[Tuple[float, float, str]], delay: float, max_words: int = 7) -> str:
+    """ترجمة مغلقة (SRT) من توقيتات الجمل: كل جملة تُقسم لمقاطع قصيرة متناسبة الوقت."""
+    out, n = [], 0
+    for start, end, sentence in cues:
+        words = sentence.replace(' ... ', ' ').split()
+        words = [w for w in words if w not in ('...', '…')]
+        if not words:
+            continue
+        chunks = [words[i:i + max_words] for i in range(0, len(words), max_words)]
+        total = sum(len(' '.join(c)) for c in chunks) or 1
+        t = start
+        for c in chunks:
+            seg = (end - start) * len(' '.join(c)) / total
+            n += 1
+            out.append(f"{n}\n{_srt_time(t + delay)} --> {_srt_time(t + seg + delay)}\n{' '.join(c)}\n")
+            t += seg
+    return '\n'.join(out)
 
 
 def _media_duration(path: str) -> float:
@@ -2089,6 +2167,13 @@ def create_reel_video(news: Dict, page_key: str, out_path: str) -> bool:
         stinger = os.path.join(workdir, 'stinger.wav')
         has_stinger = _make_stinger(stinger)
         voice_delay_ms = 900 if has_stinger else 400
+        # ترجمة مغلقة (CC) بجانب الفيديو: فيسبوك ينصح بها لأداء أفضل
+        srt_path = out_path + '.ar_AR.srt'
+        if os.path.exists(srt_path):
+            os.remove(srt_path)
+        if has_voice and _tts.last_cues:
+            with open(srt_path, 'w', encoding='utf-8') as f:
+                f.write(build_srt(_tts.last_cues, voice_delay_ms / 1000))
         duration = max(7.0, min(voice_len + voice_delay_ms / 1000 + 1.2, float(REEL_MAX_SECONDS)))
         frames = int(duration * REEL_FPS)
         pw, ph, py = layers['pw'], layers['ph'], layers['photo_y']
@@ -2178,6 +2263,7 @@ def post_reel_to_facebook(video_path: str, caption: str, page_key: str) -> bool:
         }, timeout=FB_POST_TIMEOUT)
         if r.status_code == 200 and r.json().get('success'):
             logger.info(f"🎬✅ نُشر ريل على {page_key} (video_id={video_id})")
+            _upload_captions(video_id, video_path + '.ar_AR.srt', token, page_key)
             return True
         logger.warning(f"فيسبوك رفض نشر الريل على {page_key}: {r.text[:200]}")
         return False
@@ -2187,6 +2273,24 @@ def post_reel_to_facebook(video_path: str, caption: str, page_key: str) -> bool:
     except ValueError:
         logger.warning(f"رد غير متوقع من فيسبوك عند نشر الريل على {page_key}")
         return False
+
+
+def _upload_captions(video_id: str, srt_path: str, token: str, page_key: str) -> None:
+    """رفع الترجمة المغلقة العربية للريل (لا يُفشل النشر إن تعذر)."""
+    if not os.path.exists(srt_path) or os.path.getsize(srt_path) < 20:
+        return
+    try:
+        with open(srt_path, 'rb') as f:
+            r = requests.post(
+                f'https://graph.facebook.com/{FB_GRAPH_VERSION}/{video_id}/captions',
+                files={'captions_file': ('captions.ar_AR.srt', f, 'application/octet-stream')},
+                data={'default_locale': 'ar_AR', 'access_token': token}, timeout=FB_POST_TIMEOUT)
+        if r.status_code == 200 and r.json().get('success'):
+            logger.info(f"💬 أُضيفت الترجمة المغلقة لريل {page_key}")
+        else:
+            logger.warning(f"تعذر رفع الترجمة لريل {page_key}: {r.text[:150]}")
+    except (requests.exceptions.RequestException, ValueError) as e:
+        logger.warning(f"تعذر رفع الترجمة لريل {page_key}: {e}")
 
 
 def maybe_post_reels(active_pages: List[str]) -> int:
@@ -2213,7 +2317,7 @@ def maybe_post_reels(active_pages: List[str]) -> int:
         with tempfile.TemporaryDirectory(prefix='reelout_') as tmp:
             video = os.path.join(tmp, 'reel.mp4')
             ok = create_reel_video(news, key, video) and \
-                post_reel_to_facebook(video, build_caption(news, PAGES_CONFIG[key]), key)
+                post_reel_to_facebook(video, build_reel_caption(news, PAGES_CONFIG[key]), key)
         if ok:
             posted += 1
             _reel_set_last_at(key, time.time())
