@@ -929,7 +929,6 @@ def _github_models_call(user: str) -> Optional[Dict]:
         r = requests.post(
             'https://models.github.ai/inference/chat/completions',
             headers={'Authorization': f'Bearer {GH_MODELS_TOKEN}',
-                     'Accept': 'application/vnd.github+json',
                      'Content-Type': 'application/json'},
             json={'model': GH_MODEL, 'temperature': 0.7,
                   'response_format': {'type': 'json_object'},
@@ -943,7 +942,17 @@ def _github_models_call(user: str) -> Optional[Dict]:
             logger.warning(f"⚠️ GitHub Models غير متاح الآن ({r.status_code}): {r.text[:150]}")
             return None
         r.raise_for_status()
-        data = json.loads(r.json()['choices'][0]['message']['content'])
+        try:
+            content = r.json()['choices'][0]['message']['content'] or ''
+        except (ValueError, KeyError, IndexError, TypeError):
+            logger.warning(f"⚠️ رد غير متوقع من GitHub Models ({r.status_code}, "
+                           f"{r.headers.get('content-type')}): {r.text[:200]!r}")
+            return None
+        m = re.search(r'\{.*\}', content, re.S)   # قد يأتي الـ JSON داخل ```json
+        if not m:
+            logger.warning(f"⚠️ رد بلا JSON من GitHub Models: {content[:200]!r}")
+            return None
+        data = json.loads(m.group(0))
         if not all(k in data for k in ('safe', 'headline', 'post_text', 'reel_script')):
             return None
         data['safe'] = data.get('safe') not in (False, 'false', 'False', 0)
