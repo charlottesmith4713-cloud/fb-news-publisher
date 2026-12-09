@@ -389,7 +389,7 @@ NEWS_SOURCES: Tuple[str, ...] = IRAQI_SOURCES + REGIONAL_SOURCES
 
 IRAQ_KEYWORDS: Tuple[str, ...] = (
     'العراق', 'عراق', 'بغداد', 'البصرة', 'الموصل', 'أربيل', 'كركوك',
-    'السليمانية', 'النجف', 'كربلاء', 'الكاظمي', 'السوداني', 'الحكومة العراقية',
+    'السليمانية', 'النجف', 'كربلاء', 'الكاظمي', 'شياع السوداني', 'الزيدي', 'الحكومة العراقية',
     'البرلمان العراقي', 'الجيش العراقي', 'الحشد الشعبي', 'الكرد', 'العراقي',
     'العراقية', 'العراقيين', 'دينار', 'نفط العراق',
     'واسط', 'الكوت', 'ديالى', 'بعقوبة', 'الأنبار', 'الرمادي', 'الفلوجة', 'ذي قار', 'الناصرية',
@@ -689,7 +689,7 @@ def get_unposted() -> Optional[Dict]:
                 'retry_count': row[4],
                 'summary': row[5] or '',
             }
-            if not is_policy_safe(news):
+            if not is_policy_safe(news) or not is_iraq_news(news['title'] + ' ' + news['summary']):
                 c.execute('UPDATE news SET retry_count=? WHERE id=?',
                           (MAX_RETRIES_PER_NEWS, news['id']))
                 conn.commit()
