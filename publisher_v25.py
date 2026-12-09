@@ -428,7 +428,14 @@ SUMMARY_MAX_CHARS = 220               # أقصى طول للملخص في نص �
 # ونص الريل يُكتب باللهجة البغدادية، ويُفحص الخبر ضد سياسات الربح.
 AI_MODEL = os.environ.get('AI_MODEL', 'claude-opus-5-5').strip()
 AI_EFFORT = os.environ.get('AI_EFFORT', 'medium').strip()
-AI_ENABLED = bool(os.environ.get('ANTHROPIC_API_KEY', '').strip()) and \
+# مزوّد مجاني: GitHub Models عبر GITHUB_TOKEN الخاص بـ Actions (بلا مفتاح ولا دفع).
+# Claude يُستخدم فقط إذا أُضيف سر ANTHROPIC_API_KEY (اختياري ومدفوع).
+GH_MODELS_TOKEN = os.environ.get('GH_MODELS_TOKEN', '').strip()
+GH_MODEL = os.environ.get('GH_MODEL', 'openai/gpt-4.1-mini').strip()
+GH_MODELS_DAILY_LIMIT = _env_int('GH_MODELS_DAILY_LIMIT', 140)   # الحد المجاني ~150 طلب/يوم
+AI_PROVIDER = ('claude' if os.environ.get('ANTHROPIC_API_KEY', '').strip()
+               else 'github' if GH_MODELS_TOKEN else '')
+AI_ENABLED = bool(AI_PROVIDER) and \
     os.environ.get('AI_REWRITE', '1').strip() not in ('0', 'false', 'no')
 # نص الشارة على الصور: "خبر عاجل" على كل منشور يُعد تضليلاً/إثارة حسب سياسات الربح
 BADGE_TEXT = os.environ.get('BADGE_TEXT', 'أخبار العراق').strip() or 'أخبار العراق'
@@ -868,6 +875,86 @@ def ai_rewrite(news: Dict, body: str = '') -> Optional[Dict]:
             f"العنوان: {news.get('title', '')}\n"
             f"الملخص: {news.get('summary', '')}\n"
             f"نص الخبر: {body[:3000]}")
+    if AI_PROVIDER == 'github':
+        data = _github_models_call(user)
+        if data is None:
+            return None
+    else:
+        data = _claude_call(user)
+        if data is None:
+            return None
+    for k in ('headline', 'post_text', 'reel_script'):
+        data[k] = _BAIT_PATTERN.sub('', data.get(k, '') or '').strip()
+    news['ai'] = data
+    if news_id:
+        try:
+            conn = sqlite3.connect(DB_PATH)
+            conn.execute('UPDATE news SET ai_json=? WHERE id=?',
+                         (json.dumps(data, ensure_ascii=False), news_id))
+            conn.commit()
+            conn.close()
+        except sqlite3.Error:
+            pass
+    return data
+
+
+_gh_models_blocked = False
+
+
+def _gh_usage_today(increment: bool = False) -> int:
+    """عدد طلبات GitHub Models اليوم (للبقاء ضمن الحد المجاني)."""
+    day = datetime.utcnow().strftime('%Y-%m-%d')
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        conn.execute('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)')
+        row = conn.execute('SELECT v FROM kv WHERE k=?', ('gh_models_' + day,)).fetchone()
+        n = int(row[0]) if row else 0
+        if increment:
+            n += 1
+            conn.execute('INSERT OR REPLACE INTO kv VALUES (?, ?)', ('gh_models_' + day, str(n)))
+            conn.commit()
+        conn.close()
+        return n
+    except (sqlite3.Error, ValueError):
+        return 0
+
+
+def _github_models_call(user: str) -> Optional[Dict]:
+    """GitHub Models (مجاني ضمن حد يومي). None عند التعذر أو انتهاء الحصة."""
+    global _gh_models_blocked
+    if _gh_models_blocked or _gh_usage_today() >= GH_MODELS_DAILY_LIMIT:
+        return None
+    try:
+        _gh_usage_today(increment=True)
+        r = requests.post(
+            'https://models.github.ai/inference/chat/completions',
+            headers={'Authorization': f'Bearer {GH_MODELS_TOKEN}',
+                     'Accept': 'application/vnd.github+json',
+                     'Content-Type': 'application/json'},
+            json={'model': GH_MODEL, 'temperature': 0.7,
+                  'response_format': {'type': 'json_object'},
+                  'messages': [
+                      {'role': 'system', 'content': _AI_SYSTEM +
+                       '\nالمفاتيح المطلوبة في JSON: safe, reason, headline, post_text, reel_script.'},
+                      {'role': 'user', 'content': user}]},
+            timeout=60)
+        if r.status_code in (401, 403, 429):
+            _gh_models_blocked = True   # حصة منتهية أو صلاحية ناقصة: نكمل بدون ذكاء اصطناعي
+            logger.warning(f"⚠️ GitHub Models غير متاح الآن ({r.status_code}): {r.text[:150]}")
+            return None
+        r.raise_for_status()
+        data = json.loads(r.json()['choices'][0]['message']['content'])
+        if not all(k in data for k in ('safe', 'headline', 'post_text', 'reel_script')):
+            return None
+        data['safe'] = data.get('safe') not in (False, 'false', 'False', 0)
+        data.setdefault('reason', '')
+        return data
+    except Exception as e:
+        logger.warning(f"⚠️ تعذرت إعادة الصياغة (GitHub Models): {type(e).__name__}: {e}")
+        return None
+
+
+def _claude_call(user: str) -> Optional[Dict]:
     try:
         client = _get_ai_client()
         resp = client.beta.messages.create(
@@ -887,22 +974,10 @@ def ai_rewrite(news: Dict, body: str = '') -> Optional[Dict]:
         else:
             text = next((b.text for b in resp.content if b.type == "text"), '')
             data = json.loads(text)
+        return data
     except Exception as e:
         logger.warning(f"⚠️ تعذرت إعادة الصياغة بالذكاء الاصطناعي: {type(e).__name__}: {e}")
         return None
-    for k in ('headline', 'post_text', 'reel_script'):
-        data[k] = _BAIT_PATTERN.sub('', data.get(k, '') or '').strip()
-    news['ai'] = data
-    if news_id:
-        try:
-            conn = sqlite3.connect(DB_PATH)
-            conn.execute('UPDATE news SET ai_json=? WHERE id=?',
-                         (json.dumps(data, ensure_ascii=False), news_id))
-            conn.commit()
-            conn.close()
-        except sqlite3.Error:
-            pass
-    return data
 
 
 def display_title(news: Dict) -> str:
@@ -1863,6 +1938,40 @@ def fetch_article_text(url: str, title: str = '', max_chars: int = REEL_MAX_SPEE
     return ''
 
 
+# تحويل مجاني بلا ذكاء اصطناعي: أشهر تعابير الأخبار الفصحى -> بغدادي
+_BAGHDADI_RULES: List[Tuple[str, str]] = [
+    (r'\bحتى الآن\b', 'لحد هسه'), (r'\bفي الوقت الحالي\b', 'هسه'), (r'\bالآن\b', 'هسه'),
+    (r'\bحالياً\b|\bحاليا\b', 'هسه'), (r'\bلا يوجد\b|\bليس هناك\b|\bلا توجد\b', 'ماكو'),
+    (r'\bيوجد\b|\bتوجد\b|\bهناك\b', 'اكو'), (r'\bلم يتم\b', 'ما صار'), (r'\bسيتم\b', 'راح يصير'),
+    (r'\bتم\b', 'صار'), (r'\bيتم\b', 'يصير'), (r'\bسوف\b', 'راح'),
+    (r'\bماذا\b', 'شنو'), (r'\bلماذا\b', 'ليش'), (r'\bكيف\b', 'شلون'), (r'\bأين\b', 'وين'),
+    (r'\bمتى\b', 'شوكت'), (r'\bهذه\b', 'هاي'), (r'\bهؤلاء\b', 'ذوله'),
+    (r'\bالذي\b|\bالتي\b|\bالذين\b|\bاللذين\b|\bاللتين\b', 'اللي'),
+    (r'\bأيضاً\b|\bأيضا\b', 'هم'), (r'\bلكن\b|\bولكن\b', 'بس'), (r'\bفقط\b', 'بس'),
+    (r'\bكثيراً\b|\bكثيرا\b', 'هواية'), (r'\bعدد كبير من\b', 'هواية'),
+    (r'(\S+) جداً|(\S+) جدا', lambda m: 'كلش ' + (m.group(1) or m.group(2))),
+    (r'\bيجب\b', 'لازم'), (r'\bوفقاً لـ?\b|\bوفقا لـ?\b|\bبحسب\b', 'حسب'),
+    (r'\bبعد ذلك\b', 'بعدين'), (r'\bمع\b', 'ويه'), (r'\bلكي\b|\bكي\b|\bمن أجل\b', 'حتى'),
+    (r'\bبالإضافة إلى ذلك\b|\bفضلاً عن ذلك\b', 'وفوكاها'), (r'\bشيء\b', 'شي'),
+    (r'\bأمس\b', 'البارحة'), (r'\bغداً\b|\bغدا\b', 'باجر'), (r'\bذهب\b', 'راح'),
+    (r'\bقال\b', 'كال'), (r'\bوقال\b', 'وكال'), (r'\bقالت\b', 'كالت'), (r'\bيقول\b', 'يكول'),
+    (r'\bأكثر من\b', 'فوك'), (r'\bأقل من\b', 'أقل من'), (r'\bجميع\b', 'كل'),
+]
+_BAGHDADI_OPENERS = ('هلا بيكم يا جماعة! هسه وصلنا هذا الخبر، ركزوا ويانا!',
+                     'شلونكم؟ اكو خبر جديد هسه، اسمعوه للآخر!',
+                     'هلا والله! تعالوا شوفوا شنو صاير اليوم!')
+_BAGHDADI_CLOSERS = ('هذا هو الخبر يا جماعة، وإحنا وياكم أول بأول!',
+                     'وهاي كل التفاصيل، وأي جديد نكولكم بيه!',
+                     'هذا اللي صار، وكل جديد راح توصلكم أول بأول!')
+
+
+def to_baghdadi(text: str) -> str:
+    """تحويل تقريبي للهجة البغدادية بقاموس تعابير (مجاني، بلا ذكاء اصطناعي)."""
+    for pat, rep_ in _BAGHDADI_RULES:
+        text = re.sub(pat, rep_, text)
+    return text
+
+
 def build_reel_script(news: Dict) -> str:
     """نص القراءة باللهجة البغدادية: من Claude إن توفر، وإلا قالب بغدادي + نص الخبر."""
     ai_data = news.get('ai') or ai_rewrite(news)
@@ -1876,12 +1985,13 @@ def build_reel_script(news: Dict) -> str:
     # لا نكرر العنوان إن كان المتن يبدأ به
     if body and _title_hash(body[:len(title)]) == _title_hash(title):
         body = body[len(title):].lstrip(' .،-:')
-    body = _BAIT_PATTERN.sub('', body)
-    opener = 'عاجل! هسه وصلنا هذا الخبر!' if 'عاجل' in title else 'هلا بيكم! هسه وصلنا هذا الخبر!'
-    parts = [opener, title + '!']
+    body = to_baghdadi(_BAIT_PATTERN.sub('', body))
+    k = (news.get('id') or len(title)) % 3
+    opener = ('عاجل! ' if 'عاجل' in title else '') + _BAGHDADI_OPENERS[k]
+    parts = [opener, to_baghdadi(title) + '!']
     if body:
-        parts.append('والتفاصيل، ' + body)
-    parts.append('هذا هو الخبر، وإحنا وياكم أول بأول!')
+        parts.append('والسالفة هيچ، ' .replace('چ', 'ج') + body)
+    parts.append(_BAGHDADI_CLOSERS[k])
     return ' ... '.join(parts)
 
 
