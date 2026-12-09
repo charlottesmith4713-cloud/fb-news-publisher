@@ -424,8 +424,14 @@ SUMMARY_MAX_CHARS = 220               # أقصى طول للملخص في نص �
 
 # ===== الريلز (فيديو عمودي بصوت يقرأ العنوان) =====
 REELS_ENABLED = os.environ.get('REELS_ENABLED', '1').strip() not in ('0', 'false', 'no', '')
-REEL_INTERVAL_MINUTES = _env_int('REEL_INTERVAL_MINUTES', 60)   # ريل واحد لكل صفحة كل ساعة
+REEL_INTERVAL_MINUTES = _env_int('REEL_INTERVAL_MINUTES', 30)   # ريل واحد لكل صفحة كل نصف ساعة
 REEL_VOICE = os.environ.get('REEL_VOICE', 'ar-IQ-BasselNeural').strip()  # صوت عراقي (Microsoft Edge TTS)
+# نبرة حماسية وعاجلة: أسرع قليلاً، أعلى طبقة، وصوت أقوى
+REEL_VOICE_RATE = os.environ.get('REEL_VOICE_RATE', '+12%').strip()
+REEL_VOICE_PITCH = os.environ.get('REEL_VOICE_PITCH', '+6Hz').strip()
+REEL_VOICE_VOLUME = os.environ.get('REEL_VOICE_VOLUME', '+15%').strip()
+REEL_MAX_SPEECH_CHARS = 650           # حد نص القراءة (~45 ثانية) ضمن حد الريلز 90 ثانية
+REEL_MAX_SECONDS = 80
 REEL_MAX_NEWS_AGE_HOURS = 3           # الريل يُصنع من خبر نُشر على الصفحة خلال آخر 3 ساعات
 REEL_FPS = 30
 MAX_RETRIES_PER_NEWS = 3              # محاولات قبل التخلي عن الخبر
@@ -1518,6 +1524,109 @@ def _render_reel_layers(news: Dict, p: Dict, workdir: str) -> Optional[Dict]:
             'title': title_path, 'pw': pw, 'ph': ph, 'photo_y': photo_y}
 
 
+_ARTICLE_JUNK = re.compile(
+    r'(اقرأ أيضا|اقرأ أيضاً|اقرأ المزيد|تابعونا|تابعوا|اشترك|حقوق|جميع الحقوق|للمزيد|'
+    r'شارك|انضم|تلغرام|تيليجرام|واتساب|فيسبوك|تويتر|يوتيوب|إعلان|http|www\.|©)'
+)
+
+
+_AR_STOP = {'في', 'من', 'على', 'إلى', 'الى', 'عن', 'مع', 'بعد', 'قبل', 'خلال', 'بين',
+            'التي', 'الذي', 'هذا', 'هذه', 'ذلك', 'تلك', 'أن', 'ان', 'إن', 'كان', 'قد',
+            'لا', 'ما', 'لم', 'لن', 'كما', 'حول', 'عبر', 'ضد', 'منذ', 'حتى', 'أو', 'او'}
+
+
+def _norm_ar(text: str) -> str:
+    text = re.sub(r'[أإآ]', 'ا', text).replace('ى', 'ي').replace('ة', 'ه')
+    return re.sub(r'[\u064B-\u0652\u0640]', '', text)
+
+
+def _key_words(text: str) -> set:
+    words = re.findall(r'[\u0600-\u06FF]{3,}', _norm_ar(text))
+    return {w for w in words if w not in _AR_STOP}
+
+
+def _relevant(text: str, title: str) -> bool:
+    """النص يخص نفس الخبر: يشترك مع العنوان في كلمتين مهمتين على الأقل."""
+    tk = _key_words(title)
+    if not tk:
+        return False
+    common = tk & _key_words(text)
+    need = 3 if len(tk) >= 5 else 2
+    return len(common) >= min(need, len(tk))
+
+
+def fetch_article_text(url: str, title: str = '', max_chars: int = REEL_MAX_SPEECH_CHARS) -> str:
+    """استخراج نص الخبر من صفحته لقراءته في الريل.
+
+    يبدأ من أول فقرة تخص العنوان نفسه ويأخذ الفقرات التالية حتى max_chars.
+    إن لم يجد متناً مناسباً يجرب وصف الصفحة (og:description). يعيد '' عند الفشل.
+    """
+    if not url:
+        return ''
+    try:
+        resp = requests.get(url, timeout=REQUEST_TIMEOUT, headers=REQUEST_HEADERS)
+        if resp.status_code != 200:
+            return ''
+        soup = BeautifulSoup(resp.content, 'html.parser')
+        meta_desc = ''
+        for attrs in ({'property': 'og:description'}, {'name': 'description'}):
+            tag = soup.find('meta', attrs=attrs)
+            if tag and tag.get('content'):
+                meta_desc = re.sub(r'\s+', ' ', tag['content']).strip()
+                break
+        for tag in soup(['script', 'style', 'nav', 'header', 'footer', 'aside', 'form']):
+            tag.decompose()
+
+        paras: List[str] = []
+        for para in soup.find_all('p'):
+            t = re.sub(r'\s+', ' ', para.get_text(' ', strip=True)).strip()
+            arabic = len(re.findall(r'[\u0600-\u06FF]', t))
+            if len(t) < 40 or arabic < len(t) * 0.5 or _ARTICLE_JUNK.search(t) or '@' in t:
+                continue
+            if t not in paras:
+                paras.append(t)
+
+        # أول فقرة تخص الخبر نفسه، ثم ما بعدها
+        start_i = next((i for i, t in enumerate(paras) if _relevant(t, title)), None) \
+            if title else (0 if paras else None)
+        if start_i is not None:
+            out: List[str] = []
+            total = 0
+            for t in paras[start_i:start_i + 8]:
+                if total + len(t) > max_chars:
+                    if not out:
+                        cut = t[:max_chars]
+                        end = max(cut.rfind('.'), cut.rfind('،'))
+                        out.append(cut[:end + 1] if end > 100 else cut)
+                    break
+                out.append(t)
+                total += len(t)
+            if out:
+                return ' '.join(out)
+
+        if meta_desc and len(meta_desc) >= 60 and (not title or _relevant(meta_desc, title)):
+            return meta_desc[:max_chars]
+    except Exception as e:
+        logger.debug(f"خطأ في fetch_article_text({url}): {e}")
+    return ''
+
+
+def build_reel_script(news: Dict) -> str:
+    """نص القراءة: افتتاحية عاجلة + العنوان + نص الخبر كاملاً (أو الملخص)."""
+    title = news['title'].strip().rstrip('.')
+    body = fetch_article_text(news.get('url', ''), title) or news.get('summary', '').strip()
+    summary = news.get('summary', '').strip()
+    if summary and len(summary) > len(body):
+        body = summary
+    # لا نكرر العنوان إن كان المتن يبدأ به
+    if body and _title_hash(body[:len(title)]) == _title_hash(title):
+        body = body[len(title):].lstrip(' .،-:')
+    parts = ['عاجل!', title + '!']
+    if body:
+        parts.append(body)
+    return ' ... '.join(parts)
+
+
 def _tts(text: str, out_path: str) -> bool:
     """قراءة النص بصوت عربي عراقي (edge-tts مجاني بلا مفتاح)."""
     try:
@@ -1527,7 +1636,9 @@ def _tts(text: str, out_path: str) -> bool:
         return False
     try:
         asyncio.run(asyncio.wait_for(
-            edge_tts.Communicate(text, REEL_VOICE, rate='+5%').save(out_path), timeout=40))
+            edge_tts.Communicate(text, REEL_VOICE, rate=REEL_VOICE_RATE,
+                                 pitch=REEL_VOICE_PITCH, volume=REEL_VOICE_VOLUME
+                                 ).save(out_path), timeout=90))
         return os.path.exists(out_path) and os.path.getsize(out_path) > 1000
     except Exception as e:
         logger.warning(f"⚠️ فشل توليد الصوت ({REEL_VOICE}): {e}")
@@ -1544,6 +1655,26 @@ def _media_duration(path: str) -> float:
         return 0.0
 
 
+def _make_stinger(out_path: str) -> bool:
+    """نغمة تنبيه قصيرة لـ "خبر عاجل" (تُولَّد بـ ffmpeg، بلا ملفات خارجية)."""
+    filt = (
+        "[0]afade=t=out:st=0.10:d=0.05[a];[1]afade=t=out:st=0.10:d=0.05[b];"
+        "[2]afade=t=out:st=0.25:d=0.20[c];"
+        "[a][b][c]concat=n=3:v=0:a=1,volume=0.30,aformat=channel_layouts=stereo"
+    )
+    try:
+        res = subprocess.run(
+            ['ffmpeg', '-y', '-loglevel', 'error',
+             '-f', 'lavfi', '-i', 'sine=frequency=880:duration=0.15',
+             '-f', 'lavfi', '-i', 'sine=frequency=1175:duration=0.15',
+             '-f', 'lavfi', '-i', 'sine=frequency=1760:duration=0.45',
+             '-filter_complex', filt, '-ar', '44100', out_path],
+            capture_output=True, text=True, timeout=30)
+        return res.returncode == 0 and os.path.exists(out_path)
+    except Exception:
+        return False
+
+
 def create_reel_video(news: Dict, page_key: str, out_path: str) -> bool:
     """توليد ملف MP4 للريل. يعيد True عند النجاح."""
     if not shutil.which('ffmpeg'):
@@ -1558,9 +1689,13 @@ def create_reel_video(news: Dict, page_key: str, out_path: str) -> bool:
             return False
 
         voice = os.path.join(workdir, 'voice.mp3')
-        has_voice = _tts(news['title'], voice)
+        script = build_reel_script(news)
+        has_voice = _tts(script, voice)
         voice_len = _media_duration(voice) if has_voice else 0.0
-        duration = max(7.0, min(voice_len + 1.8, 25.0))
+        stinger = os.path.join(workdir, 'stinger.wav')
+        has_stinger = _make_stinger(stinger)
+        voice_delay_ms = 900 if has_stinger else 400
+        duration = max(7.0, min(voice_len + voice_delay_ms / 1000 + 1.2, float(REEL_MAX_SECONDS)))
         frames = int(duration * REEL_FPS)
         pw, ph, py = layers['pw'], layers['ph'], layers['photo_y']
 
@@ -1573,6 +1708,8 @@ def create_reel_video(news: Dict, page_key: str, out_path: str) -> bool:
             cmd += ['-i', voice]
         else:
             cmd += ['-f', 'lavfi', '-t', f'{duration}', '-i', 'anullsrc=r=44100:cl=stereo']
+        if has_stinger:
+            cmd += ['-i', stinger]
 
         filt = (
             # زوم بطيء على صورة الخبر (Ken Burns)
@@ -1580,10 +1717,17 @@ def create_reel_video(news: Dict, page_key: str, out_path: str) -> bool:
             f":d=1:s={pw}x{ph}:fps={REEL_FPS}[ph];"
             f"[0:v][ph]overlay=40:{py}[a];"
             f"[a][2:v]overlay=0:0[b];"
-            # العنوان يظهر تدريجياً
-            f"[3:v]format=rgba,fade=in:st=0.4:d=0.6:alpha=1[t];"
-            f"[b][t]overlay=0:0,format=yuv420p[v];"
-            f"[4:a]adelay=500:all=1,apad,aresample=44100[aud]"
+            # العنوان ظاهر من أول إطار: فيسبوك يأخذ غلاف الريل من بداية الفيديو
+            f"[b][3:v]overlay=0:0,format=yuv420p[v];"
+            + (
+                # نغمة "عاجل" في البداية ثم الصوت
+                f"[4:a]aresample=44100,aformat=channel_layouts=stereo,"
+                f"adelay={voice_delay_ms}:all=1,apad[vo];"
+                f"[5:a]aresample=44100,aformat=channel_layouts=stereo,apad[st];"
+                f"[st][vo]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.95[aud]"
+                if has_stinger else
+                f"[4:a]adelay={voice_delay_ms}:all=1,apad,aresample=44100[aud]"
+            )
         )
         cmd += ['-filter_complex', filt, '-map', '[v]', '-map', '[aud]',
                 '-t', f'{duration}', '-r', str(REEL_FPS),
