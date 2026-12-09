@@ -824,9 +824,10 @@ _AI_SCHEMA = {
         "reason": {"type": "string"},
         "headline": {"type": "string"},
         "post_text": {"type": "string"},
+        "hook": {"type": "string"},
         "reel_script": {"type": "string"},
     },
-    "required": ["safe", "reason", "headline", "post_text", "reel_script"],
+    "required": ["safe", "reason", "headline", "post_text", "hook", "reel_script"],
     "additionalProperties": False,
 }
 
@@ -838,7 +839,8 @@ _AI_SYSTEM = """أنت محرر أخبار عراقي لصفحات فيسبوك 
 2. safe = false إذا كان الخبر يحوي: عنفاً صادماً أو وصفاً دموياً تفصيلياً، انتحاراً، محتوى جنسياً، خطاب كراهية أو تحريضاً طائفياً، ادعاءات صحية أو علمية مضللة، أو إذا كان النص غير مفهوم أو ليس خبراً. اكتب السبب في reason. الأخبار السياسية والأمنية العادية (اعتقال، قصف، حادث) مسموحة إذا كانت بلا تفاصيل دموية.
 3. headline: عنوان جديد بصياغتك (فصحى مبسطة)، واضح وغير مضلل، بلا كلمة "عاجل" إلا إذا كان الخبر عاجلاً فعلاً، وبلا تهويل أو أسلوب "لن تصدق".
 4. post_text: من 2 إلى 4 جمل بصياغتك الخاصة (فصحى مبسطة) تلخص الخبر وتضيف سياقاً موجوداً في النص فقط. ممنوع نسخ جمل المصدر حرفياً. ممنوع عبارات استدراج التفاعل مثل "شارك" أو "اكتب تم" أو "علّق" أو "لايك".
-5. reel_script: نص يقرأه مذيع بصوته، باللهجة البغدادية العراقية الخالصة (مثل: هسه، اكو، ماكو، شنو، ليش، هواية، كلش، گالوا، صار، راح، اليوم، ويانا، دا، يعني)، بنبرة حماسية ومتشوقة، كأنك تحچي ويه جمهورك. ابدأ بجملة افتتاح قصيرة بغدادية تشد الانتباه (من دون كلمة عاجل إلا إذا الخبر عاجل فعلاً)، بعدين احچي الخبر كامل بكل معلوماته بالبغدادي، واختم بجملة ختام قصيرة بغدادية (من دون طلب لايك أو مشاركة). اكتب الحروف عربية عادية (استخدم ك أو ج بدل گ و چ حتى يلفظها المذيع الآلي صح)، والأرقام بالكلمات إذا قصيرة. الطول بين 80 و150 كلمة، ولا تتجاوز 900 حرف.
+5. hook: جملة افتتاح قصيرة جداً (من 4 إلى 9 كلمات) باللهجة العراقية، تشد المشاهد في أول 3 ثوانٍ وتوضح لماذا يهمه الخبر (مثل: "خبر يهم كل موظف وطالب، اسمعوه!"). يجب أن تكون صادقة ومطابقة للخبر: ممنوع التهويل أو الوعود الكاذبة أو "لن تصدق" أو إخفاء الموضوع لإجبار المشاهدة.
+6. reel_script: نص يقرأه مذيع آلي عراقي، بهذا الترتيب: جملة الهوك نفسها، ثم الخبر كاملاً بكل معلوماته بالعربية الفصحى الواضحة كما يقرأها مذيع نشرة عراقي (جمل قصيرة، بلا أقواس أو رموز أو اختصارات، الأرقام والوحدات مكتوبة كاملة مثل "تسعمئة كيلوغرام")، ثم جملة ختام قصيرة باللهجة العراقية من دون طلب لايك أو مشاركة. الطول بين 70 و140 كلمة، ولا يتجاوز 900 حرف.
 أعد JSON فقط حسب المخطط."""
 
 _ai_client = None
@@ -883,7 +885,7 @@ def ai_rewrite(news: Dict, body: str = '') -> Optional[Dict]:
         data = _claude_call(user)
         if data is None:
             return None
-    for k in ('headline', 'post_text', 'reel_script'):
+    for k in ('headline', 'post_text', 'hook', 'reel_script'):
         data[k] = _BAIT_PATTERN.sub('', data.get(k, '') or '').strip()
     news['ai'] = data
     if news_id:
@@ -934,7 +936,7 @@ def _github_models_call(user: str) -> Optional[Dict]:
                   'response_format': {'type': 'json_object'},
                   'messages': [
                       {'role': 'system', 'content': _AI_SYSTEM +
-                       '\nالمفاتيح المطلوبة في JSON: safe, reason, headline, post_text, reel_script.'},
+                       '\nالمفاتيح المطلوبة في JSON: safe, reason, headline, post_text, hook, reel_script.'},
                       {'role': 'user', 'content': user}]},
             timeout=60)
         if r.status_code in (401, 403, 429):
@@ -1007,7 +1009,10 @@ def build_caption(news: Dict, page_config: Dict) -> str:
             tags.append('#' + kw.replace(' ', '_'))
     if page_config.get('name'):
         tags.append('#' + page_config['name'].replace(' ', '_'))
-    parts = [title]
+    hook = (ai_data.get('hook') or make_hook(news)).strip()
+    # المنشور يُقرأ ولا يُسمع: "اسمعوه" تصير "التفاصيل 👇"
+    hook = re.sub(r'(،\s*)?(اسمعوه( للآخر)?|ركزوا ويانا|وهاي التفاصيل|لا تفوته)!?$', '، التفاصيل 👇', hook)
+    parts = [f"{hook}\n{title}"]
     if summary:
         parts.append(summary)
     src = source_name(news.get('url', ''))
@@ -1947,60 +1952,72 @@ def fetch_article_text(url: str, title: str = '', max_chars: int = REEL_MAX_SPEE
     return ''
 
 
-# تحويل مجاني بلا ذكاء اصطناعي: أشهر تعابير الأخبار الفصحى -> بغدادي
-_BAGHDADI_RULES: List[Tuple[str, str]] = [
-    (r'\bحتى الآن\b', 'لحد هسه'), (r'\bفي الوقت الحالي\b', 'هسه'), (r'\bالآن\b', 'هسه'),
-    (r'\bحالياً\b|\bحاليا\b', 'هسه'), (r'\bلا يوجد\b|\bليس هناك\b|\bلا توجد\b', 'ماكو'),
-    (r'\bيوجد\b|\bتوجد\b|\bهناك\b', 'اكو'), (r'\bلم يتم\b', 'ما صار'), (r'\bسيتم\b', 'راح يصير'),
-    (r'\bتم\b', 'صار'), (r'\bيتم\b', 'يصير'), (r'\bسوف\b', 'راح'),
-    (r'\bماذا\b', 'شنو'), (r'\bلماذا\b', 'ليش'), (r'\bكيف\b', 'شلون'), (r'\bأين\b', 'وين'),
-    (r'\bمتى\b', 'شوكت'), (r'\bهذه\b', 'هاي'), (r'\bهؤلاء\b', 'ذوله'),
-    (r'\bالذي\b|\bالتي\b|\bالذين\b|\bاللذين\b|\bاللتين\b', 'اللي'),
-    (r'\bأيضاً\b|\bأيضا\b', 'هم'), (r'\bلكن\b|\bولكن\b', 'بس'), (r'\bفقط\b', 'بس'),
-    (r'\bكثيراً\b|\bكثيرا\b', 'هواية'), (r'\bعدد كبير من\b', 'هواية'),
-    (r'(\S+) جداً|(\S+) جدا', lambda m: 'كلش ' + (m.group(1) or m.group(2))),
-    (r'\bيجب\b', 'لازم'), (r'\bوفقاً لـ?\b|\bوفقا لـ?\b|\bبحسب\b', 'حسب'),
-    (r'\bبعد ذلك\b', 'بعدين'), (r'\bمع\b', 'ويه'), (r'\bلكي\b|\bكي\b|\bمن أجل\b', 'حتى'),
-    (r'\bبالإضافة إلى ذلك\b|\bفضلاً عن ذلك\b', 'وفوكاها'), (r'\bشيء\b', 'شي'),
-    (r'\bأمس\b', 'البارحة'), (r'\bغداً\b|\bغدا\b', 'باجر'), (r'\bذهب\b', 'راح'),
-    (r'\bقال\b', 'كال'), (r'\bوقال\b', 'وكال'), (r'\bقالت\b', 'كالت'), (r'\bيقول\b', 'يكول'),
-    (r'\bأكثر من\b', 'فوك'), (r'\bأقل من\b', 'أقل من'), (r'\bجميع\b', 'كل'),
+# ===== الهوك: أول 3 ثوانٍ باللهجة العراقية (دقيق وغير مضلل حسب سياسات الربح) =====
+_HOOKS: List[Tuple[str, str]] = [
+    (r'تعطيل|عطلة|الدوام', 'خبر يهم كل موظف وطالب، اسمعوه للآخر!'),
+    (r'راتب|رواتب|المتقاعد|منحة|سلف', 'خبر يهم كل موظف ومتقاعد، ركزوا ويانا!'),
+    (r'كهرباء|الطاقة|المولد', 'خبر الكهرباء اللي الكل ينتظره!'),
+    (r'أمطار|الأمطار|الطقس|درجات الحرارة|عاصفة|غبار|الأنواء', 'انتبهوا للجو، هذا الخبر يهمكم!'),
+    (r'مخدرات|تهريب', 'ضربة جديدة للمهربين، وهاي التفاصيل!'),
+    (r'إرهاب|إحباط|القبض|اعتقال|ضبط', 'عملية أمنية جديدة، وهاي التفاصيل!'),
+    (r'انتخاب|البرلمان|مجلس النواب|الحكومة|رئيس الوزراء|مجلس الوزراء', 'قرار جديد يخص العراقيين، اسمعوه!'),
+    (r'نفط|الدولار|سعر|أسعار|الموازنة', 'خبر يخص جيبك، لا تفوته!'),
+    (r'منتخب|مباراة|الدوري|كرة', 'جماهير الكرة، هذا الخبر إلكم!'),
 ]
-_BAGHDADI_OPENERS = ('هلا بيكم يا جماعة! هسه وصلنا هذا الخبر، ركزوا ويانا!',
-                     'شلونكم؟ اكو خبر جديد هسه، اسمعوه للآخر!',
-                     'هلا والله! تعالوا شوفوا شنو صاير اليوم!')
-_BAGHDADI_CLOSERS = ('هذا هو الخبر يا جماعة، وإحنا وياكم أول بأول!',
-                     'وهاي كل التفاصيل، وأي جديد نكولكم بيه!',
-                     'هذا اللي صار، وكل جديد راح توصلكم أول بأول!')
+_HOOK_DEFAULT = 'خبر جديد من العراق، اسمعوه للآخر!'
+_CLOSERS = ('هذا هو الخبر، وإحنا وياكم أول بأول!',
+            'وأي جديد بهالموضوع، نوصلكم بيه أول بأول!',
+            'هذي كل التفاصيل، وإحنا وياكم بكل جديد!')
 
 
-def to_baghdadi(text: str) -> str:
-    """تحويل تقريبي للهجة البغدادية بقاموس تعابير (مجاني، بلا ذكاء اصطناعي)."""
-    for pat, rep_ in _BAGHDADI_RULES:
+def make_hook(news: Dict) -> str:
+    """جملة الهوك من موضوع الخبر (بلا مبالغة أو وعود كاذبة)."""
+    title = news.get('title', '')
+    hook = next((h for pat, h in _HOOKS if re.search(pat, title)), _HOOK_DEFAULT)
+    return ('عاجل! ' + hook) if 'عاجل' in title else hook
+
+
+# تنظيف النص للقراءة الصوتية: اختصارات، أشهر مزدوجة، رموز
+_SPEECH_FIXES: List[Tuple[str, str]] = [
+    (r'(\d)\s*كغم\b', r'\1 كيلوغرام'), (r'(\d)\s*كم\b', r'\1 كيلومتر'),
+    (r'(\d)\s*%', r'\1 بالمئة'), (r'\bد\.ع\b', 'دينار عراقي'), (r'\$', ' دولار'),
+    (r'(يناير|فبراير|مارس|أبريل|مايو|يونيو|يوليو|أغسطس|سبتمبر|أكتوبر|نوفمبر|ديسمبر)\s*/\s*', ''),
+    (r'\s*/\s*', ' '), (r'[«»"“”]', ''), (r'\(\s*\)', ''), (r'\.{2,}', '،'),
+    (r'\s+([،.!؟])', r'\1'), (r'\s{2,}', ' '),
+]
+
+
+def speech_clean(text: str) -> str:
+    for pat, rep_ in _SPEECH_FIXES:
         text = re.sub(pat, rep_, text)
-    return text
+    return text.strip()
+
+
+def _strip_title_echo(body: str, title: str) -> str:
+    """حذف تكرار العنوان (أو جزئه بعد "..") من بداية المتن."""
+    for t in [title] + [x.strip() for x in re.split(r'\.\.|:|،', title) if len(x.strip()) > 12]:
+        nb, nt = _norm_ar(body[:len(t) + 5]), _norm_ar(t)
+        if nt and nb.startswith(nt):
+            body = body[len(t):].lstrip(' .،-:')
+    return body
 
 
 def build_reel_script(news: Dict) -> str:
-    """نص القراءة باللهجة البغدادية: من Claude إن توفر، وإلا قالب بغدادي + نص الخبر."""
+    """نص القراءة: هوك + ختام باللهجة العراقية، والخبر نفسه بفصحى واضحة (كمذيع عراقي)."""
     ai_data = news.get('ai') or ai_rewrite(news)
     if ai_data and ai_data.get('reel_script'):
-        return ai_data['reel_script'][:REEL_MAX_SPEECH_CHARS + 300]
+        return speech_clean(ai_data['reel_script'])[:REEL_MAX_SPEECH_CHARS + 300]
     title = news['title'].strip().rstrip('.')
     body = fetch_article_text(news.get('url', ''), title) or news.get('summary', '').strip()
     summary = news.get('summary', '').strip()
     if summary and len(summary) > len(body):
         body = summary
-    # لا نكرر العنوان إن كان المتن يبدأ به
-    if body and _title_hash(body[:len(title)]) == _title_hash(title):
-        body = body[len(title):].lstrip(' .،-:')
-    body = to_baghdadi(_BAIT_PATTERN.sub('', body))
-    k = (news.get('id') or len(title)) % 3
-    opener = ('عاجل! ' if 'عاجل' in title else '') + _BAGHDADI_OPENERS[k]
-    parts = [opener, to_baghdadi(title) + '!']
+    body = _strip_title_echo(_BAIT_PATTERN.sub('', body), title)
+    k = (news.get('id') or len(title)) % len(_CLOSERS)
+    parts = [make_hook(news), speech_clean(title.replace('..', '،')) + '.']
     if body:
-        parts.append('والسالفة هيچ، ' .replace('چ', 'ج') + body)
-    parts.append(_BAGHDADI_CLOSERS[k])
+        parts.append(speech_clean(body))
+    parts.append(_CLOSERS[k])
     return ' ... '.join(parts)
 
 
