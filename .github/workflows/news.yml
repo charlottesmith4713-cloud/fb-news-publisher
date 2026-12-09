@@ -84,9 +84,9 @@ jobs:
       # جدولة GitHub (cron) غير مضمونة وقد تتأخر ساعات أو لا تعمل.
       # لذلك كل تشغيل يطلق التشغيل التالي بنفسه بعد دقيقتين (حلقة مستمرة 24/7).
       # مجموعة concurrency تمنع أكثر من تشغيل واحد + واحد بالانتظار، فلا تتضاعف.
-      # لإيقاف الحلقة: أنشئ متغير مستودع AUTO_CHAIN بقيمة 0.
+      # لإيقاف الحلقة: أنشئ متغير مستودع AUTO_CHAIN بقيمة off.
       - name: إطلاق التشغيل التالي
-        if: always() && vars.AUTO_CHAIN != '0'
+        if: always() && vars.AUTO_CHAIN != 'off'
         run: |
           sleep 120
           gh api -X POST "repos/${{ github.repository }}/actions/workflows/news.yml/dispatches" -f ref="$GITHUB_REF_NAME" \
