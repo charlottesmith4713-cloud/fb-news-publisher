@@ -5,9 +5,11 @@ on:
     - cron: '*/15 * * * *'   # كل 15 دقيقة (GitHub قد يؤخر التشغيل بضع دقائق)
   workflow_dispatch:          # تشغيل يدوي من تبويب Actions
 
+# لا تستخدم أي Action خارجي (uses:)، لأن إعدادات المستودع تشترط تثبيت الـ Actions
+# برمز SHA كامل. كل الخطوات أوامر shell عادية.
 permissions:
-  contents: read
-  actions: write   # لإبقاء الجدولة مفعّلة (keep-alive)
+  contents: write   # لحفظ قاعدة بيانات الأخبار في الفرع data
+  actions: write    # لإبقاء الجدولة مفعّلة (keep-alive)
 
 # لا تشغيلان في نفس الوقت، وإلا قد يُنشر الخبر مرتين
 concurrency:
@@ -18,13 +20,12 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO_URL: https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-          cache: 'pip'
+      - name: جلب الكود
+        run: git clone --quiet --depth 1 --branch "$GITHUB_REF_NAME" "$REPO_URL" .
 
       - name: تثبيت الخطوط العربية
         run: |
@@ -33,14 +34,18 @@ jobs:
           sudo fc-cache -f
 
       - name: تثبيت المكتبات
-        run: pip install -r requirements.txt
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --quiet -r requirements.txt
 
       # استرجاع قاعدة بيانات الأخبار المنشورة من التشغيل السابق (لمنع التكرار)
-      - uses: actions/cache/restore@v4
-        with:
-          path: news_cache.db
-          key: news-db-${{ github.run_id }}
-          restore-keys: news-db-
+      - name: استرجاع قاعدة البيانات
+        run: |
+          if git fetch --quiet --depth 1 origin data 2>/dev/null; then
+            git show FETCH_HEAD:news_cache.db > news_cache.db && echo "✅ استُرجعت قاعدة البيانات"
+          else
+            echo "ℹ️ لا توجد قاعدة بيانات سابقة (أول تشغيل)"
+          fi
 
       - name: نشر الأخبار
         env:
@@ -52,19 +57,24 @@ jobs:
           ONCE_POST_GAP_SECONDS: '30'
         # خبران مختلفان لكل صفحة في كل تشغيل (كل 15 دقيقة ≈ 8 منشورات/ساعة لكل صفحة)
         # يفشل التشغيل إذا انتهى توكن صفحة، فيرسل GitHub تنبيهاً بالبريد
-        run: timeout 600 python publisher_v25.py --once --max-posts 2
+        run: timeout 600 .venv/bin/python publisher_v25.py --once --max-posts 2
 
-      # حفظ قاعدة البيانات للتشغيل القادم (حتى لو فشل النشر)
-      - uses: actions/cache/save@v4
+      # حفظ قاعدة البيانات في الفرع data (commit واحد يُستبدل كل مرة، حتى لو فشل النشر)
+      - name: حفظ قاعدة البيانات
         if: always()
-        with:
-          path: news_cache.db
-          key: news-db-${{ github.run_id }}
+        run: |
+          [ -f news_cache.db ] || exit 0
+          mkdir -p "$RUNNER_TEMP/data" && cp news_cache.db "$RUNNER_TEMP/data/"
+          cd "$RUNNER_TEMP/data"
+          git init --quiet
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add news_cache.db
+          git commit --quiet -m "تحديث قاعدة بيانات الأخبار"
+          git push --quiet --force "$REPO_URL" HEAD:data
 
       # GitHub يوقف الجدولة تلقائياً بعد 60 يوماً بلا نشاط في المستودع:
       # إعادة تفعيل الـ workflow في كل تشغيل تمنع ذلك، فيبقى النشر مستمراً بلا تدخل
       - name: إبقاء الجدولة مفعّلة
         if: always()
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/publish.yml/enable" || true
