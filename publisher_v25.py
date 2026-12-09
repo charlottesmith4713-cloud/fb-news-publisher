@@ -2636,6 +2636,23 @@ def _continuous_mode(active_pages: List[str]) -> int:
 # =====================================================
 # الدالة الرئيسية - dispatcher
 # =====================================================
+def _daily_alert_due(key: str) -> bool:
+    """True مرة واحدة كل 24 ساعة: حتى لا يصل بريد فشل من GitHub مع كل تشغيل."""
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        conn.execute('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)')
+        row = conn.execute('SELECT v FROM kv WHERE k=?', (key,)).fetchone()
+        now = time.time()
+        due = not row or now - float(row[0]) >= 86400
+        if due:
+            conn.execute('INSERT OR REPLACE INTO kv VALUES (?, ?)', (key, str(now)))
+            conn.commit()
+        conn.close()
+        return due
+    except (sqlite3.Error, ValueError):
+        return True
+
+
 def main() -> int:
     args = _parse_args()
 
@@ -2695,7 +2712,7 @@ def main() -> int:
     if args.once:
         rc = _once_mode(args.max_posts, active_pages)
         # فشل التشغيل عمداً عند وجود توكن منتهٍ حتى يرسل GitHub تنبيهاً بالبريد
-        return 1 if expired_pages else rc
+        return 1 if (expired_pages and _daily_alert_due('token_alert')) else rc
     else:
         return _continuous_mode(active_pages)
 
