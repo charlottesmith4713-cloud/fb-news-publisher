@@ -460,7 +460,10 @@ BADGE_TEXT = os.environ.get('BADGE_TEXT', 'أخبار العراق').strip() or 
 
 # ===== الريلز (فيديو عمودي بصوت يقرأ العنوان) =====
 REELS_ENABLED = os.environ.get('REELS_ENABLED', '1').strip() not in ('0', 'false', 'no', '')
-REEL_INTERVAL_MINUTES = _env_int('REEL_INTERVAL_MINUTES', 30)   # ريل واحد لكل صفحة كل نصف ساعة
+# فيسبوك يسمح بـ 30 ريل عبر الـ API لكل صفحة خلال 24 ساعة متحركة:
+# 29 ريل يومياً موزعة بالتساوي = ريل لكل صفحة كل 50 دقيقة (أقصى استمرارية بلا رفض)
+REEL_INTERVAL_MINUTES = _env_int('REEL_INTERVAL_MINUTES', 50)
+REEL_DAILY_LIMIT = _env_int('REEL_DAILY_LIMIT', 29)
 REEL_VOICE = os.environ.get('REEL_VOICE', 'ar-IQ-BasselNeural').strip()  # صوت عراقي (Microsoft Edge TTS)
 # نبرة حماسية وعاجلة: أسرع قليلاً، أعلى طبقة، وصوت أقوى
 REEL_VOICE_RATE = os.environ.get('REEL_VOICE_RATE', '+15%').strip()
@@ -1867,6 +1870,24 @@ def _reel_set_last_at(page_key: str, ts: float) -> None:
         logger.warning(f"خطأ في حفظ وقت الريل: {e}")
 
 
+def _reel_count_24h(page_key: str, add: bool = False) -> int:
+    """عدد ريلز الصفحة في آخر 24 ساعة (حد فيسبوك 30)."""
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        conn.execute('CREATE TABLE IF NOT EXISTS reel_log (page_key TEXT, at REAL)')
+        now = time.time()
+        if add:
+            conn.execute('INSERT INTO reel_log VALUES (?, ?)', (page_key, now))
+        conn.execute('DELETE FROM reel_log WHERE at < ?', (now - 172800,))
+        n = conn.execute('SELECT COUNT(*) FROM reel_log WHERE page_key=? AND at >= ?',
+                         (page_key, now - 86400)).fetchone()[0]
+        conn.commit()
+        conn.close()
+        return n
+    except sqlite3.Error:
+        return 0
+
+
 def _pick_reel_news(page_key: str) -> Optional[Dict]:
     """أحدث خبر نُشر على هذه الصفحة مؤخراً ولم يتحول لريل بعد."""
     try:
@@ -1875,7 +1896,6 @@ def _pick_reel_news(page_key: str) -> Optional[Dict]:
             SELECT id, title, url, image_url, summary
             FROM news
             WHERE posted=1
-              AND image_url IS NOT NULL AND image_url != ''
               AND (',' || IFNULL(posted_page, '') || ',') LIKE ?
               AND (',' || IFNULL(reel_pages, '') || ',') NOT LIKE ?
               AND posted_at >= datetime('now', '-{REEL_MAX_NEWS_AGE_HOURS} hours')
@@ -1912,7 +1932,14 @@ def _render_reel_layers(news: Dict, p: Dict, workdir: str) -> Optional[Dict]:
     """توليد طبقات الريل: خلفية، صورة الخبر، إطار الصفحة، العنوان."""
     photo = get_clean_image(news.get('image_url', ''))
     if photo is None:
-        return None
+        # بلا صورة نظيفة: خلفية بتصميم الصفحة (تدرج + نقاط زخرفية) حتى لا يتوقف الريل
+        photo = fast_gradient(1200, 850, p['bar_grad_end'], p['overlay_color'], vertical=True)
+        _d = ImageDraw.Draw(photo)
+        for xi in range(0, 1200, 60):
+            for yi in range(0, 850, 60):
+                _d.ellipse([xi - 3, yi - 3, xi + 3, yi + 3], fill=p['deco_color'])
+        _d.ellipse([450, 275, 750, 575], outline=p['deco_color'], width=6)
+        _draw_page_logo(_d, 600, 425, 140, p, get_font(170))
 
     from PIL import ImageFilter
 
@@ -2394,6 +2421,9 @@ def maybe_post_reels(active_pages: List[str]) -> int:
             break
         if now - _reel_last_at(key) < REEL_INTERVAL_MINUTES * 60:
             continue
+        if _reel_count_24h(key) >= REEL_DAILY_LIMIT:
+            logger.info(f"🎬 {key}: وصل حد فيسبوك اليومي للريلز ({REEL_DAILY_LIMIT})")
+            continue
         news = _pick_reel_news(key)
         if not news:
             logger.info(f"🎬 لا يوجد خبر حديث لريل {key}")
@@ -2411,6 +2441,7 @@ def maybe_post_reels(active_pages: List[str]) -> int:
         if ok:
             posted += 1
             _reel_set_last_at(key, time.time())
+            _reel_count_24h(key, add=True)
         else:
             # إعادة المحاولة بخبر آخر بعد 15 دقيقة
             _reel_set_last_at(key, time.time() - max(0, REEL_INTERVAL_MINUTES - 15) * 60)
