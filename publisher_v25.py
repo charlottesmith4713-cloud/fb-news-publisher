@@ -52,6 +52,10 @@ import sqlite3
 import logging
 import argparse
 import traceback
+import asyncio
+import shutil
+import subprocess
+import tempfile
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from concurrent.futures import TimeoutError as FuturesTimeoutError
@@ -417,6 +421,13 @@ ONCE_POST_GAP_SECONDS = _env_int('ONCE_POST_GAP_SECONDS', 30)
 # distribute: كل صفحة تأخذ خبراً مختلفاً (افتراضي) | same: نفس الخبر على كل الصفحات
 POST_MODE = os.environ.get('POST_MODE', 'distribute').strip().lower()
 SUMMARY_MAX_CHARS = 220               # أقصى طول للملخص في نص المنشور
+
+# ===== الريلز (فيديو عمودي بصوت يقرأ العنوان) =====
+REELS_ENABLED = os.environ.get('REELS_ENABLED', '1').strip() not in ('0', 'false', 'no', '')
+REEL_INTERVAL_MINUTES = _env_int('REEL_INTERVAL_MINUTES', 60)   # ريل واحد لكل صفحة كل ساعة
+REEL_VOICE = os.environ.get('REEL_VOICE', 'ar-IQ-BasselNeural').strip()  # صوت عراقي (Microsoft Edge TTS)
+REEL_MAX_NEWS_AGE_HOURS = 3           # الريل يُصنع من خبر نُشر على الصفحة خلال آخر 3 ساعات
+REEL_FPS = 30
 MAX_RETRIES_PER_NEWS = 3              # محاولات قبل التخلي عن الخبر
 MAX_DB_INIT_ATTEMPTS = 5              # محاولات تهيئة قاعدة البيانات
 REQUIRE_IMAGE = True                  # v26: نشر الأخبار التي لها صورة فقط
@@ -481,9 +492,16 @@ def init_db() -> bool:
 
         # ترقية قواعد البيانات القديمة: أعمدة الملخص والصفحة التي نُشر عليها الخبر
         existing = {row[1] for row in c.execute('PRAGMA table_info(news)')}
-        for col in ('summary', 'posted_page'):
+        for col in ('summary', 'posted_page', 'reel_pages'):
             if col not in existing:
                 c.execute(f'ALTER TABLE news ADD COLUMN {col} TEXT')
+
+        c.execute('''
+            CREATE TABLE IF NOT EXISTS reels (
+                page_key TEXT PRIMARY KEY,
+                last_at REAL NOT NULL
+            )
+        ''')
 
         # فهارس لتسريع الاستعلامات
         c.execute('CREATE INDEX IF NOT EXISTS idx_posted ON news(posted, retry_count)')
@@ -1349,6 +1367,321 @@ def post_to_all_pages(news: Dict, pages: Optional[List[str]] = None) -> List[str
 
 
 # =====================================================
+# الريلز: فيديو عمودي 1080×1920 من الخبر + صوت يقرأ العنوان
+# =====================================================
+REEL_W, REEL_H = 1080, 1920
+
+
+def _reel_last_at(page_key: str) -> float:
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        row = conn.execute('SELECT last_at FROM reels WHERE page_key=?', (page_key,)).fetchone()
+        conn.close()
+        return float(row[0]) if row else 0.0
+    except sqlite3.Error:
+        return 0.0
+
+
+def _reel_set_last_at(page_key: str, ts: float) -> None:
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        conn.execute('INSERT INTO reels (page_key, last_at) VALUES (?, ?) '
+                     'ON CONFLICT(page_key) DO UPDATE SET last_at=excluded.last_at',
+                     (page_key, ts))
+        conn.commit()
+        conn.close()
+    except sqlite3.Error as e:
+        logger.warning(f"خطأ في حفظ وقت الريل: {e}")
+
+
+def _pick_reel_news(page_key: str) -> Optional[Dict]:
+    """أحدث خبر نُشر على هذه الصفحة مؤخراً ولم يتحول لريل بعد."""
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        row = conn.execute(f'''
+            SELECT id, title, url, image_url, summary
+            FROM news
+            WHERE posted=1
+              AND image_url IS NOT NULL AND image_url != ''
+              AND (',' || IFNULL(posted_page, '') || ',') LIKE ?
+              AND (',' || IFNULL(reel_pages, '') || ',') NOT LIKE ?
+              AND posted_at >= datetime('now', '-{REEL_MAX_NEWS_AGE_HOURS} hours')
+            ORDER BY id DESC
+            LIMIT 1
+        ''', (f'%,{page_key},%', f'%,{page_key},%')).fetchone()
+        conn.close()
+        if row:
+            return {'id': row[0], 'title': row[1], 'url': row[2] or '',
+                    'image_url': row[3] or '', 'summary': row[4] or ''}
+    except sqlite3.Error as e:
+        logger.warning(f"خطأ في اختيار خبر الريل: {e}")
+    return None
+
+
+def _mark_reel_done(news_id: int, page_key: str) -> None:
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        conn.execute("UPDATE news SET reel_pages = CASE WHEN IFNULL(reel_pages,'')='' "
+                     "THEN ? ELSE reel_pages || ',' || ? END WHERE id=?",
+                     (page_key, page_key, news_id))
+        conn.commit()
+        conn.close()
+    except sqlite3.Error as e:
+        logger.warning(f"خطأ في تعليم الريل: {e}")
+
+
+def _cover(img: Image.Image, w: int, h: int) -> Image.Image:
+    """قص الصورة لتملأ w×h مع الحفاظ على النسبة."""
+    return ImageOps.fit(img, (w, h), method=Image.LANCZOS, centering=(0.5, 0.4))
+
+
+def _render_reel_layers(news: Dict, p: Dict, workdir: str) -> Optional[Dict]:
+    """توليد طبقات الريل: خلفية، صورة الخبر، إطار الصفحة، العنوان."""
+    photo = download_image(news.get('image_url', ''))
+    if photo is None:
+        return None
+
+    from PIL import ImageFilter
+
+    # 1) خلفية: الصورة نفسها مكبّرة ومموّهة ومعتمة
+    bg = _cover(photo, REEL_W, REEL_H).filter(ImageFilter.GaussianBlur(40))
+    bg = ImageEnhance.Brightness(bg).enhance(0.45)
+    bg_path = os.path.join(workdir, 'bg.png')
+    bg.save(bg_path)
+
+    # 2) صورة الخبر (ستتحرك بزوم بطيء) - عرض 1000 وارتفاع حسب النسبة
+    pw = 1000
+    ph = int(pw * photo.height / max(photo.width, 1))
+    ph = max(560, min(ph, 820))
+    ph -= ph % 2
+    photo_path = os.path.join(workdir, 'photo.png')
+    _cover(photo, pw * 2, ph * 2).save(photo_path)   # بدقة مضاعفة لزوم ناعم
+
+    # أسطر العنوان أولاً لحساب توسيط (الصورة + العنوان) عمودياً
+    f_title = get_font(62)
+    _probe = ImageDraw.Draw(Image.new('RGBA', (10, 10)))
+    lines = wrap_text(ar(news['title']), f_title, REEL_W - 140, _probe)
+    if len(lines) > 4:
+        lines = lines[:4]
+        lines[-1] = lines[-1][:28] + '...'
+    line_h = 92
+    gap = 70
+    content_h = ph + gap + line_h * len(lines)
+    area_top, area_bottom = 200, 1520
+    photo_y = area_top + max(0, (area_bottom - area_top - content_h) // 2)
+
+    # 3) الإطار الثابت: الشريط العلوي (شارة عاجل + شعار) + إطار الصورة + الشريط السفلي
+    chrome = Image.new('RGBA', (REEL_W, REEL_H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(chrome)
+    bar_h = 190
+    top = fast_gradient(REEL_W, bar_h, p['bar_grad_start'], p['bar_grad_end'], vertical=True)
+    chrome.paste(top, (0, 0))
+    d.line([(40, bar_h - 2), (REEL_W - 40, bar_h - 2)], fill=p['deco_color'], width=3)
+    _draw_breaking_news_badge(d, 50, 70, get_font(46), p['accent'])
+    _draw_page_logo(d, REEL_W - 115, bar_h // 2 + 5, 62, p, get_font(66))
+    # إطار حول صورة الخبر
+    d.rectangle([40 - 4, photo_y - 4, 40 + pw + 3, photo_y + ph + 3],
+                outline=p['border1'], width=4)
+    # الشريط السفلي: اسم الصفحة + التاريخ (فوق منطقة أزرار الريلز)
+    foot_y = 1560
+    d.line([(120, foot_y - 20), (REEL_W - 120, foot_y - 20)], fill=p['deco_color'], width=2)
+    name = ar(p['name'])
+    f_name = get_font(56)
+    d.text(_ink_origin(d, name, f_name, REEL_W / 2, foot_y + 30), name,
+           font=f_name, fill=p['deco_color'])
+    date_str = ar(format_arabic_date())
+    f_date = get_font(34)
+    d.text(_ink_origin(d, date_str, f_date, REEL_W / 2, foot_y + 100), date_str,
+           font=f_date, fill=(235, 235, 235))
+    chrome_path = os.path.join(workdir, 'chrome.png')
+    chrome.save(chrome_path)
+
+    # 4) العنوان (يظهر تدريجياً): أسطر كبيرة بخلفية شبه شفافة
+    title_layer = Image.new('RGBA', (REEL_W, REEL_H), (0, 0, 0, 0))
+    td = ImageDraw.Draw(title_layer)
+    block_top = photo_y + ph + gap
+    block_bottom = block_top + line_h * len(lines)
+    td.rounded_rectangle([50, block_top - 30, REEL_W - 50, block_bottom + 20],
+                         radius=28, fill=(0, 0, 0, 150))
+    td.rectangle([REEL_W - 62, block_top - 10, REEL_W - 54, block_bottom],
+                 fill=p['accent'] + (255,))
+    y = block_top
+    for line in lines:
+        x, ty = _ink_origin(td, line, f_title, REEL_W / 2, y + line_h / 2 - 6)
+        td.text((x + 3, ty + 3), line, font=f_title, fill=(0, 0, 0, 220))
+        td.text((x, ty), line, font=f_title, fill=(255, 255, 255, 255))
+        y += line_h
+    title_path = os.path.join(workdir, 'title.png')
+    title_layer.save(title_path)
+
+    return {'bg': bg_path, 'photo': photo_path, 'chrome': chrome_path,
+            'title': title_path, 'pw': pw, 'ph': ph, 'photo_y': photo_y}
+
+
+def _tts(text: str, out_path: str) -> bool:
+    """قراءة النص بصوت عربي عراقي (edge-tts مجاني بلا مفتاح)."""
+    try:
+        import edge_tts
+    except ImportError:
+        logger.warning("⚠️ مكتبة edge-tts غير مثبتة، سيكون الريل بلا صوت")
+        return False
+    try:
+        asyncio.run(asyncio.wait_for(
+            edge_tts.Communicate(text, REEL_VOICE, rate='+5%').save(out_path), timeout=40))
+        return os.path.exists(out_path) and os.path.getsize(out_path) > 1000
+    except Exception as e:
+        logger.warning(f"⚠️ فشل توليد الصوت ({REEL_VOICE}): {e}")
+        return False
+
+
+def _media_duration(path: str) -> float:
+    try:
+        out = subprocess.run(
+            ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
+             '-of', 'csv=p=0', path], capture_output=True, text=True, timeout=20)
+        return float(out.stdout.strip())
+    except Exception:
+        return 0.0
+
+
+def create_reel_video(news: Dict, page_key: str, out_path: str) -> bool:
+    """توليد ملف MP4 للريل. يعيد True عند النجاح."""
+    if not shutil.which('ffmpeg'):
+        logger.warning("⚠️ ffmpeg غير مثبت، لا يمكن صنع الريل")
+        return False
+    p = PAGES_CONFIG[page_key]
+    workdir = tempfile.mkdtemp(prefix='reel_')
+    try:
+        layers = _render_reel_layers(news, p, workdir)
+        if not layers:
+            logger.warning("⚠️ تعذّر تحميل صورة الخبر للريل")
+            return False
+
+        voice = os.path.join(workdir, 'voice.mp3')
+        has_voice = _tts(news['title'], voice)
+        voice_len = _media_duration(voice) if has_voice else 0.0
+        duration = max(7.0, min(voice_len + 1.8, 25.0))
+        frames = int(duration * REEL_FPS)
+        pw, ph, py = layers['pw'], layers['ph'], layers['photo_y']
+
+        cmd = ['ffmpeg', '-y', '-loglevel', 'error',
+               '-loop', '1', '-framerate', str(REEL_FPS), '-t', f'{duration}', '-i', layers['bg'],
+               '-loop', '1', '-framerate', str(REEL_FPS), '-t', f'{duration}', '-i', layers['photo'],
+               '-loop', '1', '-framerate', str(REEL_FPS), '-t', f'{duration}', '-i', layers['chrome'],
+               '-loop', '1', '-framerate', str(REEL_FPS), '-t', f'{duration}', '-i', layers['title']]
+        if has_voice:
+            cmd += ['-i', voice]
+        else:
+            cmd += ['-f', 'lavfi', '-t', f'{duration}', '-i', 'anullsrc=r=44100:cl=stereo']
+
+        filt = (
+            # زوم بطيء على صورة الخبر (Ken Burns)
+            f"[1:v]zoompan=z='1+0.12*on/{frames}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+            f":d=1:s={pw}x{ph}:fps={REEL_FPS}[ph];"
+            f"[0:v][ph]overlay=40:{py}[a];"
+            f"[a][2:v]overlay=0:0[b];"
+            # العنوان يظهر تدريجياً
+            f"[3:v]format=rgba,fade=in:st=0.4:d=0.6:alpha=1[t];"
+            f"[b][t]overlay=0:0,format=yuv420p[v];"
+            f"[4:a]adelay=500:all=1,apad,aresample=44100[aud]"
+        )
+        cmd += ['-filter_complex', filt, '-map', '[v]', '-map', '[aud]',
+                '-t', f'{duration}', '-r', str(REEL_FPS),
+                '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p',
+                '-c:a', 'aac', '-b:a', '128k', '-ac', '2',
+                '-movflags', '+faststart', out_path]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        if res.returncode != 0 or not os.path.exists(out_path):
+            logger.warning(f"⚠️ فشل ffmpeg: {res.stderr[-300:]}")
+            return False
+        logger.info(f"🎬 ريل جاهز: {duration:.1f} ثانية | صوت: {'نعم' if has_voice else 'لا'} | "
+                    f"{os.path.getsize(out_path) // 1024} KB")
+        return True
+    except Exception as e:
+        logger.warning(f"⚠️ خطأ في صنع الريل: {e}")
+        logger.debug(traceback.format_exc())
+        return False
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def post_reel_to_facebook(video_path: str, caption: str, page_key: str) -> bool:
+    """نشر فيديو كريل على صفحة فيسبوك (رفع على 3 مراحل حسب Reels API)."""
+    p = PAGES_CONFIG[page_key]
+    token, page_id = p['token'], p['page_id']
+    base = f'https://graph.facebook.com/{FB_GRAPH_VERSION}/{page_id}/video_reels'
+    try:
+        # 1) بدء الرفع
+        r = requests.post(base, data={'upload_phase': 'start', 'access_token': token},
+                          timeout=FB_POST_TIMEOUT)
+        if r.status_code != 200 or 'video_id' not in r.json():
+            logger.warning(f"فيسبوك رفض بدء رفع الريل على {page_key}: {r.text[:200]}")
+            return False
+        video_id = r.json()['video_id']
+        upload_url = r.json().get('upload_url') or \
+            f'https://rupload.facebook.com/video-upload/{FB_GRAPH_VERSION}/{video_id}'
+
+        # 2) رفع الملف
+        size = os.path.getsize(video_path)
+        with open(video_path, 'rb') as f:
+            r = requests.post(upload_url, data=f, timeout=180, headers={
+                'Authorization': f'OAuth {token}',
+                'offset': '0',
+                'file_size': str(size),
+            })
+        if r.status_code != 200 or not r.json().get('success'):
+            logger.warning(f"فشل رفع ملف الريل على {page_key}: {r.text[:200]}")
+            return False
+
+        # 3) إنهاء ونشر
+        r = requests.post(base, data={
+            'upload_phase': 'finish', 'video_id': video_id, 'video_state': 'PUBLISHED',
+            'description': caption, 'access_token': token,
+        }, timeout=FB_POST_TIMEOUT)
+        if r.status_code == 200 and r.json().get('success'):
+            logger.info(f"🎬✅ نُشر ريل على {page_key} (video_id={video_id})")
+            return True
+        logger.warning(f"فيسبوك رفض نشر الريل على {page_key}: {r.text[:200]}")
+        return False
+    except requests.exceptions.RequestException as e:
+        logger.warning(f"خطأ شبكة عند نشر الريل على {page_key}: {e}")
+        return False
+    except ValueError:
+        logger.warning(f"رد غير متوقع من فيسبوك عند نشر الريل على {page_key}")
+        return False
+
+
+def maybe_post_reels(active_pages: List[str]) -> int:
+    """ريل واحد لكل صفحة إذا مرّ REEL_INTERVAL_MINUTES منذ آخر ريل. يعيد عدد الريلز المنشورة."""
+    if not REELS_ENABLED:
+        return 0
+    posted = 0
+    now = time.time()
+    for key in active_pages:
+        if _shutdown_requested:
+            break
+        if now - _reel_last_at(key) < REEL_INTERVAL_MINUTES * 60:
+            continue
+        news = _pick_reel_news(key)
+        if not news:
+            logger.info(f"🎬 لا يوجد خبر حديث لريل {key}")
+            continue
+        logger.info(f"🎬 صنع ريل لـ {key}: {news['title'][:50]}...")
+        _mark_reel_done(news['id'], key)   # لا نعيد المحاولة بنفس الخبر إن فشل
+        with tempfile.TemporaryDirectory(prefix='reelout_') as tmp:
+            video = os.path.join(tmp, 'reel.mp4')
+            ok = create_reel_video(news, key, video) and \
+                post_reel_to_facebook(video, build_caption(news, PAGES_CONFIG[key]), key)
+        if ok:
+            posted += 1
+            _reel_set_last_at(key, time.time())
+        else:
+            # إعادة المحاولة بخبر آخر بعد 15 دقيقة
+            _reel_set_last_at(key, time.time() - max(0, REEL_INTERVAL_MINUTES - 15) * 60)
+    return posted
+
+
+# =====================================================
 # تحليل المعطيات من سطر الأوامر
 # =====================================================
 def _parse_args() -> argparse.Namespace:
@@ -1565,6 +1898,13 @@ def _once_mode(max_posts: int, active_pages: List[str]) -> int:
             logger.warning("⚠️ فشل النشر في هذه الجولة، التوقف حتى التشغيل القادم")
             break
 
+    reel_count = 0
+    if not _shutdown_requested:
+        try:
+            reel_count = maybe_post_reels(active_pages)
+        except Exception as e:
+            logger.warning(f"خطأ في الريلز: {e}")
+
     try:
         deleted = cleanup_old()
         if deleted > 0:
@@ -1574,7 +1914,8 @@ def _once_mode(max_posts: int, active_pages: List[str]) -> int:
 
     elapsed = time.time() - start_time
     logger.info("=" * 60)
-    logger.info(f"📊 ملخص الدورة: {post_count} منشور | {fail_count} فشل | {elapsed:.1f} ثانية")
+    logger.info(f"📊 ملخص الدورة: {post_count} منشور | {reel_count} ريل | "
+                f"{fail_count} فشل | {elapsed:.1f} ثانية")
     logger.info("=" * 60)
     return 0
 
@@ -1607,6 +1948,11 @@ def _continuous_mode(active_pages: List[str]) -> int:
                     last_post_time = time.time()
                     page_idx += 1
                     post_count += ok
+
+            try:
+                maybe_post_reels(active_pages)
+            except Exception as e:
+                logger.warning(f"خطأ في الريلز: {e}")
 
             cleanup_counter += 1
             if cleanup_counter >= CLEANUP_INTERVAL_CYCLES:
