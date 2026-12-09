@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  actions: write   # لإبقاء الجدولة مفعّلة (keep-alive)
 
 # لا تشغيلان في نفس الوقت، وإلا قد يُنشر الخبر مرتين
 concurrency:
@@ -49,7 +50,9 @@ jobs:
           PAGE_TEIN: ${{ secrets.PAGE_TEIN }}
           NEWS_DB_PATH: news_cache.db
           ONCE_POST_GAP_SECONDS: '30'
-        run: timeout 600 python publisher_v25.py --once --max-posts 3
+        # خبران مختلفان لكل صفحة في كل تشغيل (كل 15 دقيقة ≈ 8 منشورات/ساعة لكل صفحة)
+        # يفشل التشغيل إذا انتهى توكن صفحة، فيرسل GitHub تنبيهاً بالبريد
+        run: timeout 600 python publisher_v25.py --once --max-posts 2
 
       # حفظ قاعدة البيانات للتشغيل القادم (حتى لو فشل النشر)
       - uses: actions/cache/save@v4
@@ -57,3 +60,11 @@ jobs:
         with:
           path: news_cache.db
           key: news-db-${{ github.run_id }}
+
+      # GitHub يوقف الجدولة تلقائياً بعد 60 يوماً بلا نشاط في المستودع:
+      # إعادة تفعيل الـ workflow في كل تشغيل تمنع ذلك، فيبقى النشر مستمراً بلا تدخل
+      - name: إبقاء الجدولة مفعّلة
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/publish.yml/enable" || true

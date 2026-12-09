@@ -414,6 +414,9 @@ FB_GRAPH_VERSION = os.environ.get('FB_GRAPH_VERSION', 'v23.0').strip()
 MIN_POST_INTERVAL_SECONDS = _env_int('MIN_POST_INTERVAL_SECONDS', 300)
 # الانتظار بين المنشورات داخل دورة --once
 ONCE_POST_GAP_SECONDS = _env_int('ONCE_POST_GAP_SECONDS', 30)
+# distribute: كل صفحة تأخذ خبراً مختلفاً (افتراضي) | same: نفس الخبر على كل الصفحات
+POST_MODE = os.environ.get('POST_MODE', 'distribute').strip().lower()
+SUMMARY_MAX_CHARS = 220               # أقصى طول للملخص في نص المنشور
 MAX_RETRIES_PER_NEWS = 3              # محاولات قبل التخلي عن الخبر
 MAX_DB_INIT_ATTEMPTS = 5              # محاولات تهيئة قاعدة البيانات
 REQUIRE_IMAGE = True                  # v26: نشر الأخبار التي لها صورة فقط
@@ -476,6 +479,12 @@ def init_db() -> bool:
             )
         ''')
 
+        # ترقية قواعد البيانات القديمة: أعمدة الملخص والصفحة التي نُشر عليها الخبر
+        existing = {row[1] for row in c.execute('PRAGMA table_info(news)')}
+        for col in ('summary', 'posted_page'):
+            if col not in existing:
+                c.execute(f'ALTER TABLE news ADD COLUMN {col} TEXT')
+
         # فهارس لتسريع الاستعلامات
         c.execute('CREATE INDEX IF NOT EXISTS idx_posted ON news(posted, retry_count)')
         c.execute('CREATE INDEX IF NOT EXISTS idx_saved_at ON news(saved_at)')
@@ -525,7 +534,7 @@ def _title_hash(title: str) -> str:
     return hashlib.md5(normalized.encode('utf-8')).hexdigest()
 
 
-def save_news(title: str, url: str, image_url: str = '') -> bool:
+def save_news(title: str, url: str, image_url: str = '', summary: str = '') -> bool:
     """حفظ خبر مع dedup بـ hash. يُرجع True إذا تم الإدراج (خبر جديد).
 
     منذ v26: لا يحفظ الأخبار بدون صورة (REQUIRE_IMAGE=True).
@@ -542,8 +551,9 @@ def save_news(title: str, url: str, image_url: str = '') -> bool:
         conn = sqlite3.connect(DB_PATH)
         c = conn.cursor()
         c.execute(
-            'INSERT OR IGNORE INTO news (title_hash, title, url, image_url) VALUES (?, ?, ?, ?)',
-            (h, title, url, image_url)
+            'INSERT OR IGNORE INTO news (title_hash, title, url, image_url, summary) '
+            'VALUES (?, ?, ?, ?, ?)',
+            (h, title, url, image_url, summary)
         )
         inserted = c.rowcount > 0
         conn.commit()
@@ -584,7 +594,7 @@ def get_unposted() -> Optional[Dict]:
         c = conn.cursor()
         for _ in range(15):  # حد أقصى لمحاولات إيجاد خبر بصورة في المرة الواحدة
             c.execute('''
-                SELECT id, title, url, image_url, retry_count
+                SELECT id, title, url, image_url, retry_count, summary
                 FROM news
                 WHERE posted=0 AND retry_count < ?
                 ORDER BY id ASC
@@ -599,6 +609,7 @@ def get_unposted() -> Optional[Dict]:
                 'url': row[2] or '',
                 'image_url': row[3] or '',
                 'retry_count': row[4],
+                'summary': row[5] or '',
             }
             if news['image_url'] or not REQUIRE_IMAGE:
                 conn.close()
@@ -623,14 +634,14 @@ def get_unposted() -> Optional[Dict]:
     return None
 
 
-def mark_posted(news_id: int) -> None:
-    """تعليم الخبر كمنشور."""
+def mark_posted(news_id: int, pages: str = '') -> None:
+    """تعليم الخبر كمنشور (مع حفظ الصفحة/الصفحات التي نُشر عليها)."""
     try:
         conn = sqlite3.connect(DB_PATH)
         c = conn.cursor()
         c.execute(
-            'UPDATE news SET posted=1, posted_at=CURRENT_TIMESTAMP WHERE id=?',
-            (news_id,)
+            'UPDATE news SET posted=1, posted_at=CURRENT_TIMESTAMP, posted_page=? WHERE id=?',
+            (pages, news_id)
         )
         conn.commit()
         conn.close()
@@ -675,6 +686,60 @@ def cleanup_old() -> int:
 # =====================================================
 # جلب الأخبار (متوازي الآن - تسريع 8x)
 # =====================================================
+_SUMMARY_BOILERPLATE = re.compile(
+    r'(The post .*|ظهرت المقالة .*|ظهر المقال .*|اقرأ المزيد.*|Read more.*|\[…\]|\[\.\.\.\])',
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def clean_summary(summary_html: str, title: str = '') -> str:
+    """تحويل ملخص RSS (HTML) إلى نص قصير نظيف، أو '' إن كان مكرراً للعنوان."""
+    if not summary_html:
+        return ''
+    try:
+        text = BeautifulSoup(summary_html, 'html.parser').get_text(' ')
+    except Exception:
+        text = re.sub(r'<[^>]+>', ' ', summary_html)
+    text = _SUMMARY_BOILERPLATE.sub('', text)
+    text = re.sub(r'\s+', ' ', text).strip(' .-–|')
+    if len(text) < 25:
+        return ''
+    if title and (_title_hash(text[:len(title)]) == _title_hash(title) or text in title):
+        return ''
+    if len(text) > SUMMARY_MAX_CHARS:
+        cut = text[:SUMMARY_MAX_CHARS]
+        # القطع عند نهاية جملة أو كلمة
+        end = max(cut.rfind('.'), cut.rfind('،'), cut.rfind('؟'))
+        cut = cut[:end + 1] if end > SUMMARY_MAX_CHARS // 2 else cut[:cut.rfind(' ')] + '...'
+        text = cut
+    return text
+
+
+HASHTAG_KEYWORDS: Tuple[str, ...] = (
+    'بغداد', 'البصرة', 'الموصل', 'أربيل', 'كركوك', 'النجف', 'كربلاء',
+    'السليمانية', 'الأنبار', 'ديالى', 'بابل', 'ذي قار', 'ميسان', 'واسط',
+    'صلاح الدين', 'دهوك', 'المثنى', 'الديوانية', 'نينوى',
+)
+
+
+def build_caption(news: Dict, page_config: Dict) -> str:
+    """نص المنشور: العنوان + ملخص قصير + وسوم."""
+    title = news.get('title', '').strip()
+    summary = news.get('summary', '').strip()
+    text = f"{title} {summary}"
+    tags = ['#العراق']
+    for kw in HASHTAG_KEYWORDS:
+        if kw in text and len(tags) < 4:
+            tags.append('#' + kw.replace(' ', '_'))
+    if page_config.get('name'):
+        tags.append('#' + page_config['name'].replace(' ', '_'))
+    parts = [title]
+    if summary:
+        parts.append(summary)
+    parts.append(' '.join(tags))
+    return '\n\n'.join(parts)
+
+
 def is_iraq_news(text: str) -> bool:
     """التحقق من أن الخبر يتعلق بالعراق."""
     if not text:
@@ -759,6 +824,7 @@ def _fetch_from_source(source: str) -> List[Dict]:
                     'title': title,
                     'url': url,
                     'image_url': image_url,
+                    'summary': clean_summary(summary, title),
                 })
             except Exception as e:
                 logger.debug(f"خطأ في entry من {source}: {e}")
@@ -1217,14 +1283,14 @@ def post_to_facebook(news: Dict, page_key: str) -> bool:
             resp = requests.post(
                 f'https://graph.facebook.com/{FB_GRAPH_VERSION}/{page_id}/photos',
                 files={'source': ('post.jpg', img_bytes, 'image/jpeg')},
-                data={'caption': news['title'], 'access_token': token},
+                data={'caption': build_caption(news, p), 'access_token': token},
                 timeout=FB_POST_TIMEOUT,
             )
         else:
             # fallback: نص فقط
             resp = requests.post(
                 f'https://graph.facebook.com/{FB_GRAPH_VERSION}/{page_id}/feed',
-                data={'message': news['title'], 'access_token': token},
+                data={'message': build_caption(news, p), 'access_token': token},
                 timeout=FB_POST_TIMEOUT,
             )
 
@@ -1248,11 +1314,11 @@ def post_to_facebook(news: Dict, page_key: str) -> bool:
         return False
 
 
-def post_to_all_pages(news: Dict) -> List[str]:
+def post_to_all_pages(news: Dict, pages: Optional[List[str]] = None) -> List[str]:
     """نشر على جميع الصفحات النشطة بالتوازي."""
     posted: List[str] = []
 
-    active_pages = [k for k, v in PAGES_CONFIG.items() if v.get('token')]
+    active_pages = pages or [k for k, v in PAGES_CONFIG.items() if v.get('token')]
     if not active_pages:
         logger.error("❌ لا توجد صفحات بتوكنات صالحة!")
         return posted
@@ -1306,9 +1372,9 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         '--max-posts',
         type=int,
-        default=10,
+        default=2,
         metavar='N',
-        help='حد أقصى للمنشورات في وضع --once (افتراضي: 10)'
+        help='عدد المنشورات لكل صفحة في وضع --once (افتراضي: 2)'
     )
     parser.add_argument(
         '--verify-sources',
@@ -1373,65 +1439,132 @@ def _verify_sources_mode() -> int:
 # =====================================================
 # وضع الدورة الواحدة (--once لـ GitHub Actions)
 # =====================================================
-def _once_mode(max_posts: int, active_pages: List[str]) -> int:
-    """تنفيذ دورة واحدة كاملة ثم خروج. مصمَّم لـ GitHub Actions."""
-    logger.info(f"🔄 وضع الدورة الواحدة - حد أقصى {max_posts} منشور")
-    start_time = time.time()
+def check_page_tokens(pages: List[str]) -> Tuple[List[str], List[str]]:
+    """فحص توكن كل صفحة عبر Graph API.
 
-    # 1. جلب الأخبار الجديدة
+    يعيد (صفحات صالحة، صفحات توكنها منتهي/ملغى). خطأ الشبكة لا يُعتبر توكناً
+    منتهياً (حتى لا تتوقف الصفحات بسبب انقطاع مؤقت).
+    """
+    valid: List[str] = []
+    invalid: List[str] = []
+    for key in pages:
+        p = PAGES_CONFIG[key]
+        try:
+            resp = requests.get(
+                f"https://graph.facebook.com/{FB_GRAPH_VERSION}/{p['page_id']}",
+                params={'fields': 'id,name', 'access_token': p['token']},
+                timeout=REQUEST_TIMEOUT,
+            )
+            if resp.status_code == 200:
+                valid.append(key)
+                continue
+            try:
+                err = resp.json().get('error', {})
+            except ValueError:
+                err = {}
+            logger.error(
+                f"❌ توكن صفحة {p['name']} ({key}) لا يعمل: "
+                f"{err.get('message', resp.text[:150])}"
+            )
+            invalid.append(key)
+        except requests.exceptions.RequestException as e:
+            logger.warning(f"⚠️ تعذّر فحص توكن {key} (سيُستخدم كما هو): {e}")
+            valid.append(key)
+    return valid, invalid
+
+
+def _post_news_to(news: Dict, pages: List[str]) -> List[str]:
+    """نشر خبر واحد على صفحات محددة وتحديث قاعدة البيانات."""
+    title_short = news['title'][:50]
+    logger.info(f"📝 نشر على {', '.join(pages)}: {title_short}... "
+                f"(محاولة {news['retry_count'] + 1})")
+    posted: List[str] = []
+    if len(pages) == 1:
+        if post_to_facebook(news, pages[0]):
+            posted = pages[:]
+    else:
+        posted = post_to_all_pages(news, pages)
+
+    if posted:
+        mark_posted(news['id'], ','.join(posted))
+        logger.info(f"✅ نُشر على {len(posted)}/{len(pages)} ({', '.join(posted)})")
+    else:
+        new_retry = increment_retry(news['id'])
+        if new_retry >= MAX_RETRIES_PER_NEWS:
+            logger.warning(f"⚠️ تخطي الخبر بعد {MAX_RETRIES_PER_NEWS} محاولات")
+        else:
+            logger.info(f"🔄 سيُعاد لاحقاً (محاولة {new_retry})")
+    return posted
+
+
+def publish_round(active_pages: List[str], page_order: Optional[List[str]] = None) -> Tuple[int, int, bool]:
+    """جولة نشر واحدة.
+
+    distribute: كل صفحة تأخذ خبراً مختلفاً. same: خبر واحد على كل الصفحات.
+    يعيد (عدد المنشورات الناجحة، عدد الفشل، هل نفدت الأخبار).
+    """
+    ok = failed = 0
+    if POST_MODE == 'same':
+        news = get_unposted()
+        if not news:
+            return 0, 0, True
+        if _post_news_to(news, active_pages):
+            ok += 1
+        else:
+            failed += 1
+        return ok, failed, False
+
+    for page in (page_order or active_pages):
+        if _shutdown_requested:
+            break
+        news = get_unposted()
+        if not news:
+            return ok, failed, True
+        if _post_news_to(news, [page]):
+            ok += 1
+        else:
+            failed += 1
+    return ok, failed, False
+
+
+def _fetch_and_store() -> None:
     try:
         news_list = fetch_news()
         new_count = sum(
             1 for n in news_list
-            if save_news(n['title'], n['url'], n.get('image_url', ''))
+            if save_news(n['title'], n['url'], n.get('image_url', ''), n.get('summary', ''))
         )
         logger.info(f"📰 جلب {new_count} خبر جديد من {len(news_list)} مرشّح")
     except Exception as e:
         logger.error(f"خطأ في جلب الأخبار: {e}")
 
-    # 2. نشر حتى max_posts خبر
-    post_count = 0
-    skip_count = 0
-    for i in range(max_posts):
+
+def _once_mode(max_posts: int, active_pages: List[str]) -> int:
+    """دورة واحدة ثم خروج (GitHub Actions).
+
+    max_posts = عدد المنشورات لكل صفحة في هذا التشغيل.
+    """
+    logger.info(f"🔄 وضع الدورة الواحدة - حتى {max_posts} منشور لكل صفحة "
+                f"(وضع النشر: {POST_MODE})")
+    start_time = time.time()
+    _fetch_and_store()
+
+    post_count = fail_count = 0
+    for r in range(max_posts):
         if _shutdown_requested:
             break
-        unposted = get_unposted()
-        if not unposted:
-            logger.info("✓ لا توجد أخبار جديدة للنشر")
+        if r > 0 and ONCE_POST_GAP_SECONDS > 0:
+            _interruptible_sleep(ONCE_POST_GAP_SECONDS)
+        ok, failed, exhausted = publish_round(active_pages)
+        post_count += ok
+        fail_count += failed
+        if exhausted:
+            logger.info("✓ لا توجد أخبار جديدة أخرى للنشر")
+            break
+        if ok == 0 and failed > 0:
+            logger.warning("⚠️ فشل النشر في هذه الجولة، التوقف حتى التشغيل القادم")
             break
 
-        if post_count > 0 and ONCE_POST_GAP_SECONDS > 0:
-            _interruptible_sleep(ONCE_POST_GAP_SECONDS)
-            if _shutdown_requested:
-                break
-
-        title_short = unposted['title'][:50]
-        attempt_num = unposted['retry_count'] + 1
-        logger.info(f"📝 [{i+1}/{max_posts}] نشر: {title_short}... (محاولة {attempt_num})")
-
-        try:
-            posted_pages = post_to_all_pages(unposted)
-        except Exception as e:
-            logger.error(f"خطأ في النشر: {e}")
-            posted_pages = []
-
-        if posted_pages:
-            mark_posted(unposted['id'])
-            post_count += 1
-            logger.info(
-                f"✅ نُشر على {len(posted_pages)}/{len(active_pages)} صفحات "
-                f"({', '.join(posted_pages)})"
-            )
-        else:
-            new_retry = increment_retry(unposted['id'])
-            if new_retry >= MAX_RETRIES_PER_NEWS:
-                logger.warning(f"⚠️ تخطي بعد {MAX_RETRIES_PER_NEWS} محاولات")
-                skip_count += 1
-            else:
-                logger.info(f"🔄 سيُعاد لاحقاً (محاولة {new_retry})")
-                break  # توقف لو فشل النشر (قد يكون فيسبوك معطّل)
-
-    # 3. تنظيف
     try:
         deleted = cleanup_old()
         if deleted > 0:
@@ -1439,97 +1572,54 @@ def _once_mode(max_posts: int, active_pages: List[str]) -> int:
     except Exception as e:
         logger.debug(f"خطأ في التنظيف: {e}")
 
-    # 4. ملخص
     elapsed = time.time() - start_time
     logger.info("=" * 60)
-    logger.info(
-        f"📊 ملخص الدورة: {post_count} منشور | "
-        f"{skip_count} تخطي | {elapsed:.1f} ثانية"
-    )
+    logger.info(f"📊 ملخص الدورة: {post_count} منشور | {fail_count} فشل | {elapsed:.1f} ثانية")
     logger.info("=" * 60)
-
     return 0
 
 
-# =====================================================
-# وضع الحلقة المستمرة (افتراضي - VPS/PythonAnywhere)
-# =====================================================
 def _continuous_mode(active_pages: List[str]) -> int:
-    """الحلقة المستمرة (الوضع الافتراضي)."""
-    fetch_counter = 0
+    """الحلقة المستمرة (VPS): منشور كل MIN_POST_INTERVAL_SECONDS بالتناوب بين الصفحات."""
+    fetch_counter = FETCH_INTERVAL_CYCLES  # جلب فوري عند البدء
     cleanup_counter = 0
     post_count = 0
-    start_time = time.time()
+    page_idx = 0
     last_post_time = 0.0
+    start_time = time.time()
 
     while not _shutdown_requested:
         try:
             loop_start = time.time()
 
-            # جلب دوري
             fetch_counter += 1
             if fetch_counter >= FETCH_INTERVAL_CYCLES:
                 fetch_counter = 0
-                try:
-                    news_list = fetch_news()
-                    new_count = sum(
-                        1 for n in news_list
-                        if save_news(n['title'], n['url'], n.get('image_url', ''))
-                    )
-                    if new_count > 0:
-                        logger.info(
-                            f"📰 جلب {new_count} خبر جديد من {len(news_list)} مرشّح"
-                        )
-                except Exception as e:
-                    logger.warning(f"خطأ في جلب الأخبار: {e}")
+                _fetch_and_store()
 
-            # نشر (مع احترام أقل فترة بين المنشورات)
-            try:
-                can_post = time.time() - last_post_time >= MIN_POST_INTERVAL_SECONDS
-                unposted = get_unposted() if can_post else None
-                if unposted:
+            if time.time() - last_post_time >= MIN_POST_INTERVAL_SECONDS:
+                if POST_MODE == 'same':
+                    order = None
+                else:
+                    order = [active_pages[page_idx % len(active_pages)]]
+                ok, failed, exhausted = publish_round(active_pages, order)
+                if ok or failed:
                     last_post_time = time.time()
-                    title_short = unposted['title'][:50]
-                    attempt_num = unposted['retry_count'] + 1
-                    logger.info(f"📝 نشر: {title_short}... (محاولة {attempt_num})")
-                    posted_pages = post_to_all_pages(unposted)
-                    if posted_pages:
-                        mark_posted(unposted['id'])
-                        post_count += 1
-                        logger.info(
-                            f"✅ نُشر على {len(posted_pages)}/{len(active_pages)} صفحات "
-                            f"({', '.join(posted_pages)}) | إجمالي: {post_count}"
-                        )
-                    else:
-                        new_retry = increment_retry(unposted['id'])
-                        if new_retry >= MAX_RETRIES_PER_NEWS:
-                            logger.warning(
-                                f"⚠️ تخطي بعد {MAX_RETRIES_PER_NEWS} محاولات"
-                            )
-                        else:
-                            logger.info(f"🔄 سيُعاد لاحقاً (محاولة {new_retry})")
-                elif can_post:
-                    logger.debug("⏳ لا توجد أخبار جديدة")
-            except Exception as e:
-                logger.warning(f"خطأ في دورة النشر: {e}")
+                    page_idx += 1
+                    post_count += ok
 
-            # تنظيف دوري
             cleanup_counter += 1
             if cleanup_counter >= CLEANUP_INTERVAL_CYCLES:
                 cleanup_counter = 0
                 try:
                     deleted = cleanup_old()
                     elapsed_min = (time.time() - start_time) / 60
-                    logger.info(
-                        f"🧹 حُذف {deleted} | تشغيل: {elapsed_min:.0f}د | "
-                        f"منشورات: {post_count}"
-                    )
+                    logger.info(f"🧹 حُذف {deleted} | تشغيل: {elapsed_min:.0f}د | "
+                                f"منشورات: {post_count}")
                 except Exception as e:
                     logger.debug(f"خطأ في التنظيف: {e}")
 
-            # انتظار مع استجابة للإشارات
-            elapsed = time.time() - loop_start
-            wait = max(0.0, LOOP_DELAY_SECONDS - elapsed)
+            wait = max(0.0, LOOP_DELAY_SECONDS - (time.time() - loop_start))
             if wait > 0:
                 _interruptible_sleep(wait)
 
@@ -1537,7 +1627,6 @@ def _continuous_mode(active_pages: List[str]) -> int:
             logger.error(f"خطأ غير متوقع في الحلقة: {e}")
             logger.debug(traceback.format_exc())
             time.sleep(5)
-            continue
 
     elapsed_min = (time.time() - start_time) / 60
     logger.info("=" * 60)
@@ -1593,12 +1682,23 @@ def main() -> int:
         logger.error("   اضبط واحد على الأقل من:")
         logger.error("   PAGE_SALSSAL, PAGE_CHAI, PAGE_TABOGA, PAGE_TEIN")
         return 1
+    active_pages, expired_pages = check_page_tokens(active_pages)
+    if expired_pages:
+        logger.error("=" * 60)
+        logger.error(f"🔑 توكنات منتهية أو ملغاة: {', '.join(expired_pages)}")
+        logger.error("   حدّث أسرار GitHub (PAGE_...) لهذه الصفحات بتوكنات جديدة")
+        logger.error("=" * 60)
+    if not active_pages:
+        logger.error("❌ لا توجد أي صفحة بتوكن صالح، إيقاف")
+        return 1
     logger.info(f"📋 صفحات مفعّلة ({len(active_pages)}): {', '.join(active_pages)}")
     logger.info(f"⏰ بدء التشغيل: {datetime.now():%Y-%m-%d %H:%M:%S}")
 
     # التشغيل بالوضع المطلوب
     if args.once:
-        return _once_mode(args.max_posts, active_pages)
+        rc = _once_mode(args.max_posts, active_pages)
+        # فشل التشغيل عمداً عند وجود توكن منتهٍ حتى يرسل GitHub تنبيهاً بالبريد
+        return 1 if expired_pages else rc
     else:
         return _continuous_mode(active_pages)
 
