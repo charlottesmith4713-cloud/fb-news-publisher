@@ -5,6 +5,7 @@ on:
 
 permissions:
   contents: read
+  models: read
 
 jobs:
   runner-test:
@@ -17,3 +18,12 @@ jobs:
           echo "OS: $(uname -a)"
           echo "UTC: $(date -u)"
           python3 --version
+
+      - name: اختبار GitHub Models المجاني (اللهجة البغدادية)
+        env:
+          GH_MODELS_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          curl -sS -i https://models.github.ai/inference/chat/completions \
+            -H "Authorization: Bearer $GH_MODELS_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d '{"model":"openai/gpt-4.1-mini","response_format":{"type":"json_object"},"messages":[{"role":"user","content":"أعد JSON فيه المفتاح reel_script: جملتين باللهجة البغدادية عن خبر افتتاح جسر جديد في بغداد"}]}' | head -c 2500
