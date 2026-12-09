@@ -1,2 +1,16 @@
-news_cache.db
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+
+# Python
 __pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Runtime database and logs
+news_cache.db
+news_cache.db-shm
+news_cache.db-wal
+*.log

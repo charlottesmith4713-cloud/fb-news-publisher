@@ -1,0 +1,19 @@
+name: اختبار GitHub Runner
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  runner-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: تأكيد أن GitHub خصص Runner
+        run: |
+          echo "Runner started successfully"
+          echo "OS: $(uname -a)"
+          echo "UTC: $(date -u)"
+          python3 --version
