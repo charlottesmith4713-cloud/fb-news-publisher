@@ -80,3 +80,14 @@ jobs:
       - name: إبقاء الجدولة مفعّلة
         if: always()
         run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/news.yml/enable" || true
+
+      # جدولة GitHub (cron) غير مضمونة وقد تتأخر ساعات أو لا تعمل.
+      # لذلك كل تشغيل يطلق التشغيل التالي بنفسه بعد دقيقتين (حلقة مستمرة 24/7).
+      # مجموعة concurrency تمنع أكثر من تشغيل واحد + واحد بالانتظار، فلا تتضاعف.
+      # لإيقاف الحلقة: أنشئ متغير مستودع AUTO_CHAIN بقيمة 0.
+      - name: إطلاق التشغيل التالي
+        if: always() && vars.AUTO_CHAIN != '0'
+        run: |
+          sleep 120
+          gh api -X POST "repos/${{ github.repository }}/actions/workflows/news.yml/dispatches" -f ref="$GITHUB_REF_NAME" \
+            && echo "✅ أُطلق التشغيل التالي" || echo "⚠️ تعذر إطلاق التشغيل التالي"
