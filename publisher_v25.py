@@ -351,6 +351,16 @@ IRAQI_SOURCES: Tuple[str, ...] = (
     'https://www.iraqakhbar.com/feed/',            # أخبار العراق
     'https://iraqpaper.com/feed/',                 # جريدة العراق الإخبارية
     'https://www.al-furatnews.com/feed/',          # الفرات نيوز
+    'https://ultrairaq.ultrasawt.com/rss.xml',     # ألترا عراق
+    'https://www.alsabaah.iq/rss.xml',             # جريدة الصباح
+    'https://baghdadtoday.news/rss.xml',           # بغداد اليوم
+    'https://www.alaalem.com/feed/',               # العالم الجديد
+    'https://almadapaper.net/feed/',               # المدى
+    # منصات تيليغرام العامة (t.me/s/...)
+    'tg:media964',                                 # 964
+    'tg:Utviraq',                                  # UTV
+    'tg:baghdadtoday',                             # بغداد اليوم
+    'tg:rudawarabic',                              # رووداو عربية
 )
 
 # المصادر الإقليمية: يُشترط ذكر العراق في العنوان نفسه (وليس الملخص فقط)
@@ -369,6 +379,10 @@ REGIONAL_SOURCES: Tuple[str, ...] = (
     'https://arabic.cnn.com/api/v1/rss/world/rss.xml',                  # CNN عربي - العالم
     'https://aawsat.com/feed',                                          # الشرق الأوسط
     'https://24.ae/feed',                                               # 24 الإماراتية
+    'https://www.annahar.com/rss',                                      # النهار
+    'https://www.aa.com.tr/ar/rss/default?cat=guncel',                  # الأناضول
+    'https://www.alquds.co.uk/feed/',                                   # القدس العربي
+    'https://www.ultrasawt.com/rss.xml',                                # ألترا صوت
 )
 
 NEWS_SOURCES: Tuple[str, ...] = IRAQI_SOURCES + REGIONAL_SOURCES
@@ -378,6 +392,10 @@ IRAQ_KEYWORDS: Tuple[str, ...] = (
     'السليمانية', 'النجف', 'كربلاء', 'الكاظمي', 'السوداني', 'الحكومة العراقية',
     'البرلمان العراقي', 'الجيش العراقي', 'الحشد الشعبي', 'الكرد', 'العراقي',
     'العراقية', 'العراقيين', 'دينار', 'نفط العراق',
+    'واسط', 'الكوت', 'ديالى', 'بعقوبة', 'الأنبار', 'الرمادي', 'الفلوجة', 'ذي قار', 'الناصرية',
+    'ميسان', 'العمارة', 'الديوانية', 'القادسية', 'المثنى', 'السماوة', 'بابل', 'الحلة',
+    'صلاح الدين', 'تكريت', 'سامراء', 'نينوى', 'دهوك', 'حلبجة', 'كردستان', 'كوردستان',
+    'مجلس الوزراء', 'مجلس النواب', 'الإطار التنسيقي', 'هيئة النزاهة', 'الرافدين', 'البنك المركزي العراقي',
 )
 
 
@@ -454,7 +472,8 @@ REEL_MAX_NEWS_AGE_HOURS = 3           # الريل يُصنع من خبر نُش
 REEL_FPS = 30
 MAX_RETRIES_PER_NEWS = 3              # محاولات قبل التخلي عن الخبر
 MAX_DB_INIT_ATTEMPTS = 5              # محاولات تهيئة قاعدة البيانات
-REQUIRE_IMAGE = True                  # v26: نشر الأخبار التي لها صورة فقط
+# بلا صورة نظيفة: يُنشر الخبر بتصميم الصفحة (بطاقة) بدل تخطيه. REQUIRE_IMAGE=1 لإعادة الشرط
+REQUIRE_IMAGE = os.environ.get('REQUIRE_IMAGE', '0').strip() in ('1', 'true', 'yes')
 NEWS_CLEANUP_AFTER_DAYS = 7           # حذف الأخبار الأقدم من X أيام (زدنا من 3 إلى 7)
 FETCH_INTERVAL_CYCLES = 3             # جلب أخبار كل X دورات (3×10=30 ثانية)
 CLEANUP_INTERVAL_CYCLES = 120         # تنظيف كل X دورة (120×10=20 دقيقة)
@@ -576,6 +595,19 @@ def _title_hash(title: str) -> str:
     return hashlib.md5(normalized.encode('utf-8')).hexdigest()
 
 
+def _is_same_story(c, title: str) -> bool:
+    """نفس الحدث بصياغة مصدر آخر؟ (تشابه كلمات العنوان مع أخبار آخر 36 ساعة)"""
+    kw = _key_words(title)
+    if len(kw) < 3:
+        return False
+    for (other,) in c.execute("SELECT title FROM news WHERE saved_at >= datetime('now', '-36 hours')"):
+        okw = _key_words(other)
+        common = len(kw & okw)
+        if common >= 3 and common / min(len(kw), len(okw) or 1) >= 0.6:
+            return True
+    return False
+
+
 def save_news(title: str, url: str, image_url: str = '', summary: str = '') -> bool:
     """حفظ خبر مع dedup بـ hash. يُرجع True إذا تم الإدراج (خبر جديد).
 
@@ -592,6 +624,9 @@ def save_news(title: str, url: str, image_url: str = '', summary: str = '') -> b
     try:
         conn = sqlite3.connect(DB_PATH)
         c = conn.cursor()
+        if _is_same_story(c, title):
+            conn.close()
+            return False
         c.execute(
             'INSERT OR IGNORE INTO news (title_hash, title, url, image_url, summary) '
             'VALUES (?, ?, ?, ?, ?)',
@@ -639,7 +674,8 @@ def get_unposted() -> Optional[Dict]:
                 SELECT id, title, url, image_url, retry_count, summary
                 FROM news
                 WHERE posted=0 AND retry_count < ?
-                ORDER BY id ASC
+                  AND saved_at >= datetime('now', '-24 hours')
+                ORDER BY id DESC
                 LIMIT 1
             ''', (MAX_RETRIES_PER_NEWS,))
             row = c.fetchone()
@@ -659,10 +695,6 @@ def get_unposted() -> Optional[Dict]:
                 conn.commit()
                 logger.info(f"🚫 تخطي خبر مخالف لسياسات الربح: {news['title'][:50]}")
                 continue
-            if not REQUIRE_IMAGE:
-                conn.close()
-                return news
-
             image_url = news['image_url']
             if image_url and get_clean_image(image_url) is None:
                 image_url = ''   # صورة RSS مرفوضة (شعار قناة) أو تالفة: نجرب صورة الصفحة
@@ -678,6 +710,13 @@ def get_unposted() -> Optional[Dict]:
                 news['image_url'] = image_url
                 return news
 
+            if not REQUIRE_IMAGE:
+                if news['image_url']:
+                    c.execute("UPDATE news SET image_url='' WHERE id=?", (news['id'],))
+                    conn.commit()
+                conn.close()
+                news['image_url'] = ''   # بطاقة بتصميم الصفحة بدل صورة عليها شعار
+                return news
             # لا صورة صالحة: تخطٍّ نهائي
             c.execute('UPDATE news SET retry_count=? WHERE id=?',
                       (MAX_RETRIES_PER_NEWS, news['id']))
@@ -819,12 +858,20 @@ _SOURCE_NAMES = {
     'aliraqnews.com': 'العراق نيوز', 'almasalah.com': 'المسلة', 'iraqakhbar.com': 'أخبار العراق',
     'iraqpaper.com': 'الصحيفة العراقية', 'kitabat.com': 'كتابات', 'sotaliraq.com': 'صوت العراق',
     'iraq-businessnews.com': 'أخبار الأعمال العراقية', '24.ae': '24 الإماراتي',
+    'ultrasawt.com': 'ألترا صوت', 'alsabaah.iq': 'جريدة الصباح', 'baghdadtoday.news': 'بغداد اليوم',
+    'alaalem.com': 'العالم الجديد', 'almadapaper.net': 'المدى', 'annahar.com': 'النهار',
+    'aa.com.tr': 'الأناضول', 'alquds.co.uk': 'القدس العربي',
 }
+_TG_NAMES = {'media964': '964', 'utviraq': 'UTV', 'baghdadtoday': 'بغداد اليوم',
+             'rudawarabic': 'رووداو'}
 
 
 def source_name(url: str) -> str:
     """اسم المصدر بالعربي (بلا رابط: الروابط في النص تقلل الوصول)."""
     host = urlparse(url or '').netloc.lower()
+    if host == 't.me':
+        ch = urlparse(url).path.strip('/').split('/')[0].lower()
+        return _TG_NAMES.get(ch, ch)
     for dom, name in _SOURCE_NAMES.items():
         if host == dom or host.endswith('.' + dom):
             return name
@@ -1115,10 +1162,50 @@ def extract_image(entry, source_url: str = '') -> str:
     return ''
 
 
+_TG_JUNK = re.compile(r'(متابعتنا|يمكنكم متابعة|Facebook|Instagram|YouTube|واتساب|اشترك|للاشتراك|رابط القناة|تابعونا|إعلان|للإعلان|t\.me/|https?://)')
+
+
+def _fetch_telegram(channel: str) -> List[Dict]:
+    """أخبار قناة تيليغرام عامة من صفحة المعاينة t.me/s/<channel> (بلا مفتاح)."""
+    items: List[Dict] = []
+    resp = requests.get(f'https://t.me/s/{channel}', timeout=REQUEST_TIMEOUT, headers=REQUEST_HEADERS)
+    if resp.status_code != 200:
+        return items
+    soup = BeautifulSoup(resp.text, 'html.parser')
+    for msg in soup.select('div.tgme_widget_message')[-15:]:
+        post = msg.get('data-post', '')
+        tdiv = msg.select_one('div.tgme_widget_message_text')
+        if not post or not tdiv:
+            continue
+        for br in tdiv.find_all('br'):
+            br.replace_with('\n')
+        lines = [re.sub(r'#\S+', '', l).strip(' .-–|') for l in tdiv.get_text().split('\n')]
+        lines = [l for l in lines if len(l) > 3 and not _TG_JUNK.search(l)]
+        if not lines:
+            continue
+        title = re.sub(r'^[^\w«"(]+', '', lines[0]).strip()   # إزالة رموز/إيموجي البداية
+        if len(title) < 15 or len(title) > 220:
+            continue
+        summary = ' '.join(lines[1:])
+        if not is_iraq_news(title + ' ' + summary):
+            continue
+        image_url = ''
+        ph = msg.select_one('a.tgme_widget_message_photo_wrap')
+        if ph:
+            m = re.search(r"background-image:url\('([^']+)'\)", ph.get('style', ''))
+            if m:
+                image_url = m.group(1)
+        items.append({'title': title, 'url': f'https://t.me/{post}', 'image_url': image_url,
+                      'summary': clean_summary(summary, title)})
+    return items
+
+
 def _fetch_from_source(source: str) -> List[Dict]:
     """جلب الأخبار من مصدر واحد (يُنفّذ بالتوازي)."""
     news_items: List[Dict] = []
     try:
+        if source.startswith('tg:'):
+            return _fetch_telegram(source[3:])
         resp = requests.get(source, timeout=REQUEST_TIMEOUT, headers=REQUEST_HEADERS)
         if resp.status_code != 200:
             logger.debug(f"{source} رد بـ {resp.status_code}")
@@ -1570,17 +1657,20 @@ def create_post_image(
         # ═══════════════════════════════════════════════
         #             عنوان الخبر داخل الصورة
         # ═══════════════════════════════════════════════
-        font_title = get_font(40)
+        # بلا صورة: عنوان كبير في منتصف البطاقة (تصميم نصي)
+        font_title = get_font(40 if news_image else 62)
         title_ar = ar(title)
         max_title_w = W - PAD * 4
         title_lines = wrap_text(title_ar, font_title, max_title_w, draw)
-        if len(title_lines) > 3:
-            title_lines = title_lines[:3]
+        max_lines = 3 if news_image else 5
+        if len(title_lines) > max_lines:
+            title_lines = title_lines[:max_lines]
             title_lines[-1] = title_lines[-1][:30] + '...'
 
-        line_height = 56
+        line_height = 56 if news_image else 88
         total_h = len(title_lines) * line_height
-        title_y_start = H - BAR - PAD - total_h - 20
+        title_y_start = (H - BAR - PAD - total_h - 20) if news_image else \
+            (iy + (ih - total_h) // 2)
 
         # خط زخرفي فوق العنوان
         draw.line(
