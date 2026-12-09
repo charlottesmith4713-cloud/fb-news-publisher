@@ -427,9 +427,9 @@ REELS_ENABLED = os.environ.get('REELS_ENABLED', '1').strip() not in ('0', 'false
 REEL_INTERVAL_MINUTES = _env_int('REEL_INTERVAL_MINUTES', 30)   # ريل واحد لكل صفحة كل نصف ساعة
 REEL_VOICE = os.environ.get('REEL_VOICE', 'ar-IQ-BasselNeural').strip()  # صوت عراقي (Microsoft Edge TTS)
 # نبرة حماسية وعاجلة: أسرع قليلاً، أعلى طبقة، وصوت أقوى
-REEL_VOICE_RATE = os.environ.get('REEL_VOICE_RATE', '+12%').strip()
-REEL_VOICE_PITCH = os.environ.get('REEL_VOICE_PITCH', '+6Hz').strip()
-REEL_VOICE_VOLUME = os.environ.get('REEL_VOICE_VOLUME', '+15%').strip()
+REEL_VOICE_RATE = os.environ.get('REEL_VOICE_RATE', '+15%').strip()
+REEL_VOICE_PITCH = os.environ.get('REEL_VOICE_PITCH', '+10Hz').strip()
+REEL_VOICE_VOLUME = os.environ.get('REEL_VOICE_VOLUME', '+25%').strip()
 REEL_MAX_SPEECH_CHARS = 650           # حد نص القراءة (~45 ثانية) ضمن حد الريلز 90 ثانية
 REEL_MAX_SECONDS = 80
 REEL_MAX_NEWS_AGE_HOURS = 3           # الريل يُصنع من خبر نُشر على الصفحة خلال آخر 3 ساعات
@@ -635,19 +635,26 @@ def get_unposted() -> Optional[Dict]:
                 'retry_count': row[4],
                 'summary': row[5] or '',
             }
-            if news['image_url'] or not REQUIRE_IMAGE:
+            if not REQUIRE_IMAGE:
                 conn.close()
                 return news
 
-            image_url = _find_article_image(news['url'])
+            image_url = news['image_url']
+            if image_url and get_clean_image(image_url) is None:
+                image_url = ''   # صورة RSS مرفوضة (شعار قناة) أو تالفة: نجرب صورة الصفحة
+            if not image_url:
+                found = _find_article_image(news['url'])
+                if found and found != news['image_url'] and get_clean_image(found) is not None:
+                    image_url = found
             if image_url:
-                c.execute('UPDATE news SET image_url=? WHERE id=?', (image_url, news['id']))
-                conn.commit()
+                if image_url != news['image_url']:
+                    c.execute('UPDATE news SET image_url=? WHERE id=?', (image_url, news['id']))
+                    conn.commit()
                 conn.close()
                 news['image_url'] = image_url
                 return news
 
-            # لا صورة: تخطٍّ نهائي
+            # لا صورة صالحة: تخطٍّ نهائي
             c.execute('UPDATE news SET retry_count=? WHERE id=?',
                       (MAX_RETRIES_PER_NEWS, news['id']))
             conn.commit()
@@ -906,6 +913,89 @@ def download_image(url: str) -> Optional[Image.Image]:
     return None
 
 
+# =====================================================
+# تنظيف صور الأخبار من شعارات القنوات
+# =====================================================
+# قص الحواف: شعارات القنوات وحقوق المصورين تكون عادة في الزوايا والأطراف
+LOGO_CROP_TOP = 0.12
+LOGO_CROP_BOTTOM = 0.10
+LOGO_CROP_SIDES = 0.07
+# كلمات تدل على صورة/بطاقة عليها هوية قناة (تُرفض الصورة كاملة)
+_BRAND_PATTERN = re.compile(
+    r'(www|https?|\.com|\.net|\.tv|\.iq|\.org|\.ae|السومرية|الشرقية|الفرات|رووداو|روداو|'
+    r'شفق|دجلة|العهد|الرابعة|'
+    r'\b(?:UTV|NRT|Rudaw|Alsumaria|Alsharqiya|Shafaq|Dijlah|Kurdistan24|AlAhad|AlRabiaa|'
+    r'INA|Reuters|AFP|Getty|alamy|shutterstock)\b)',
+    re.IGNORECASE,
+)
+_clean_image_cache: Dict[str, Optional[Image.Image]] = {}
+
+
+def _ocr_words(img: Image.Image) -> List[Tuple[str, int]]:
+    """كلمات النص في الصورة (Tesseract عربي+إنجليزي). [] إن لم يكن مثبتاً."""
+    if not shutil.which('tesseract'):
+        return []
+    try:
+        small = img.copy()
+        small.thumbnail((1280, 1280))
+        with tempfile.NamedTemporaryFile(suffix='.png') as tmp:
+            small.save(tmp.name)
+            out = subprocess.run(
+                ['tesseract', tmp.name, '-', '-l', 'ara+eng', '--psm', '11', 'tsv'],
+                capture_output=True, text=True, timeout=40)
+        words: List[Tuple[str, int]] = []
+        for line in out.stdout.splitlines()[1:]:
+            cols = line.split('\t')
+            if len(cols) == 12 and cols[11].strip():
+                try:
+                    conf = int(float(cols[10]))
+                except ValueError:
+                    continue
+                words.append((cols[11].strip(), conf))
+        return words
+    except Exception as e:
+        logger.debug(f"خطأ OCR: {e}")
+        return []
+
+
+def is_branded_image(img: Image.Image) -> bool:
+    """صورة عليها هوية قناة (موقع/اسم قناة) أو بطاقة نصية (كثير من الكتابة)."""
+    words = _ocr_words(img)
+    if not words:
+        return False
+    text = ' '.join(w for w, c in words if c >= 55)
+    if _BRAND_PATTERN.search(text):
+        return True
+    solid = [w for w, c in words if c >= 75 and len(w) >= 3]
+    return len(solid) >= 8
+
+
+def get_clean_image(url: str) -> Optional[Image.Image]:
+    """تحميل صورة الخبر وتنظيفها من الشعارات.
+
+    - ترفض الصور التي عليها اسم/موقع قناة أو كتابة كثيرة (بطاقات القنوات)
+    - تقص حواف الصورة حيث توضع الشعارات وحقوق المصورين عادة
+    تعيد None إن كانت الصورة غير صالحة.
+    """
+    if not url:
+        return None
+    if url in _clean_image_cache:
+        cached = _clean_image_cache[url]
+        return cached.copy() if cached is not None else None
+    img = download_image(url)
+    result: Optional[Image.Image] = None
+    if img is not None and min(img.size) >= 200:
+        if is_branded_image(img):
+            logger.info(f"🚫 صورة عليها شعار/هوية قناة، استُبعدت: {url[:80]}")
+        else:
+            w, h = img.size
+            box = (int(w * LOGO_CROP_SIDES), int(h * LOGO_CROP_TOP),
+                   int(w * (1 - LOGO_CROP_SIDES)), int(h * (1 - LOGO_CROP_BOTTOM)))
+            result = img.crop(box)
+    _clean_image_cache[url] = result
+    return result.copy() if result is not None else None
+
+
 def wrap_text(text: str, font, max_width: int, draw) -> List[str]:
     """تقسيم النص إلى أسطر تناسب العرض."""
     words = text.split()
@@ -1102,7 +1192,7 @@ def create_post_image(
         iw = W - PAD * 2
         ih = H - BAR * 2 - PAD
 
-        news_image = download_image(image_url)
+        news_image = get_clean_image(image_url)
         if news_image:
             news_resized = news_image.resize((iw, ih), Image.LANCZOS)
             news_resized = ImageEnhance.Contrast(news_resized).enhance(1.1)
@@ -1443,7 +1533,7 @@ def _cover(img: Image.Image, w: int, h: int) -> Image.Image:
 
 def _render_reel_layers(news: Dict, p: Dict, workdir: str) -> Optional[Dict]:
     """توليد طبقات الريل: خلفية، صورة الخبر، إطار الصفحة، العنوان."""
-    photo = download_image(news.get('image_url', ''))
+    photo = get_clean_image(news.get('image_url', ''))
     if photo is None:
         return None
 
@@ -1621,9 +1711,11 @@ def build_reel_script(news: Dict) -> str:
     # لا نكرر العنوان إن كان المتن يبدأ به
     if body and _title_hash(body[:len(title)]) == _title_hash(title):
         body = body[len(title):].lstrip(' .،-:')
-    parts = ['عاجل!', title + '!']
+    # افتتاحية وختام باللهجة العراقية، والخبر نفسه كما ورد (دقة المعلومة)
+    parts = ['عاجل! هسه وصلنا هذا الخبر!', title + '!']
     if body:
         parts.append(body)
+    parts.append('تابعونا حتى يوصلكم كل جديد، أول بأول!')
     return ' ... '.join(parts)
 
 

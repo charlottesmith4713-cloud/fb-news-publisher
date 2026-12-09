@@ -19,7 +19,7 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 20
     env:
       GH_TOKEN: ${{ github.token }}
       REPO_URL: https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git
@@ -27,10 +27,10 @@ jobs:
       - name: جلب الكود
         run: git clone --quiet --depth 1 --branch "$GITHUB_REF_NAME" "$REPO_URL" .
 
-      - name: تثبيت الخطوط العربية و ffmpeg (للريلز)
+      - name: تثبيت الخطوط العربية و ffmpeg (للريلز) و OCR (لكشف الشعارات)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libraqm0 fonts-noto-core fonts-dejavu-core fontconfig ffmpeg
+          sudo apt-get install -y -qq libraqm0 fonts-noto-core fonts-dejavu-core fontconfig ffmpeg tesseract-ocr tesseract-ocr-ara
           sudo fc-cache -f
 
       - name: تثبيت المكتبات
@@ -58,7 +58,7 @@ jobs:
         # حتى 5 أخبار مختلفة لكل صفحة في كل تشغيل بفاصل 30 ثانية بين الجولات
         # (عملياً ينشر كل خبر جديد له صورة فور ظهوره؛ الحد الفعلي هو عدد الأخبار الجديدة)
         # يفشل التشغيل إذا انتهى توكن صفحة، فيرسل GitHub تنبيهاً بالبريد
-        run: timeout 600 .venv/bin/python publisher_v25.py --once --max-posts 5
+        run: timeout 1020 .venv/bin/python publisher_v25.py --once --max-posts 5
 
       # حفظ قاعدة البيانات في الفرع data (commit واحد يُستبدل كل مرة، حتى لو فشل النشر)
       - name: حفظ قاعدة البيانات
