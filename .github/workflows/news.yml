@@ -53,6 +53,7 @@ jobs:
           PAGE_CHAI: ${{ secrets.PAGE_CHAI }}
           PAGE_TABOGA: ${{ secrets.PAGE_TABOGA }}
           PAGE_TEIN: ${{ secrets.PAGE_TEIN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           NEWS_DB_PATH: news_cache.db
           ONCE_POST_GAP_SECONDS: '30'
         # حتى 5 أخبار مختلفة لكل صفحة في كل تشغيل بفاصل 30 ثانية بين الجولات

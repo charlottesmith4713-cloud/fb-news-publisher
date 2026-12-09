@@ -5,3 +5,4 @@ Pillow
 python-bidi
 arabic_reshaper
 edge-tts
+anthropic

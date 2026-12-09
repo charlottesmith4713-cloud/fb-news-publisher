@@ -56,11 +56,12 @@ import asyncio
 import shutil
 import subprocess
 import tempfile
+import json
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from typing import Optional, Dict, List, Tuple
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 
 # =====================================================
@@ -422,6 +423,16 @@ ONCE_POST_GAP_SECONDS = _env_int('ONCE_POST_GAP_SECONDS', 30)
 POST_MODE = os.environ.get('POST_MODE', 'distribute').strip().lower()
 SUMMARY_MAX_CHARS = 220               # أقصى طول للملخص في نص المنشور
 
+# ===== إعادة الصياغة بالذكاء الاصطناعي (Claude) - اختيارية =====
+# مع سر ANTHROPIC_API_KEY: كل خبر يُعاد صياغته بأسلوب الصفحة (محتوى أصلي)،
+# ونص الريل يُكتب باللهجة البغدادية، ويُفحص الخبر ضد سياسات الربح.
+AI_MODEL = os.environ.get('AI_MODEL', 'claude-opus-5-5').strip()
+AI_EFFORT = os.environ.get('AI_EFFORT', 'medium').strip()
+AI_ENABLED = bool(os.environ.get('ANTHROPIC_API_KEY', '').strip()) and \
+    os.environ.get('AI_REWRITE', '1').strip() not in ('0', 'false', 'no')
+# نص الشارة على الصور: "خبر عاجل" على كل منشور يُعد تضليلاً/إثارة حسب سياسات الربح
+BADGE_TEXT = os.environ.get('BADGE_TEXT', 'أخبار العراق').strip() or 'أخبار العراق'
+
 # ===== الريلز (فيديو عمودي بصوت يقرأ العنوان) =====
 REELS_ENABLED = os.environ.get('REELS_ENABLED', '1').strip() not in ('0', 'false', 'no', '')
 REEL_INTERVAL_MINUTES = _env_int('REEL_INTERVAL_MINUTES', 30)   # ريل واحد لكل صفحة كل نصف ساعة
@@ -498,7 +509,7 @@ def init_db() -> bool:
 
         # ترقية قواعد البيانات القديمة: أعمدة الملخص والصفحة التي نُشر عليها الخبر
         existing = {row[1] for row in c.execute('PRAGMA table_info(news)')}
-        for col in ('summary', 'posted_page', 'reel_pages'):
+        for col in ('summary', 'posted_page', 'reel_pages', 'ai_json'):
             if col not in existing:
                 c.execute(f'ALTER TABLE news ADD COLUMN {col} TEXT')
 
@@ -635,6 +646,12 @@ def get_unposted() -> Optional[Dict]:
                 'retry_count': row[4],
                 'summary': row[5] or '',
             }
+            if not is_policy_safe(news):
+                c.execute('UPDATE news SET retry_count=? WHERE id=?',
+                          (MAX_RETRIES_PER_NEWS, news['id']))
+                conn.commit()
+                logger.info(f"🚫 تخطي خبر مخالف لسياسات الربح: {news['title'][:50]}")
+                continue
             if not REQUIRE_IMAGE:
                 conn.close()
                 return news
@@ -663,6 +680,17 @@ def get_unposted() -> Optional[Dict]:
     except sqlite3.Error as e:
         logger.warning(f"خطأ في get_unposted: {e}")
     return None
+
+
+def _skip_news(news_id: int) -> None:
+    """تخطي خبر نهائياً (لا يُنشر)."""
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        conn.execute('UPDATE news SET retry_count=? WHERE id=?', (MAX_RETRIES_PER_NEWS, news_id))
+        conn.commit()
+        conn.close()
+    except sqlite3.Error as e:
+        logger.warning(f"خطأ في _skip_news: {e}")
 
 
 def mark_posted(news_id: int, pages: str = '') -> None:
@@ -753,10 +781,141 @@ HASHTAG_KEYWORDS: Tuple[str, ...] = (
 )
 
 
+# =====================================================
+# الامتثال لسياسات الربح من فيسبوك + إعادة الصياغة
+# =====================================================
+# محتوى ممنوع من الربح أو يقيّد الوصول: العنف الصادم، الانتحار، الإثارة المضللة
+_UNSAFE_PATTERN = re.compile(
+    r'(أشلاء|جثث|جثة|مقطّع|مقطعة|ذبح|نحر|قطع رأس|إعدام ميداني|مشاهد مروعة|مشاهد صادمة|'
+    r'فيديو صادم|فيديو مروع|بالفيديو|لحظة مقتل|لحظة انفجار|دماء|انتحار|ينتحر|انتحرت|'
+    r'اغتصاب|تحرش جنسي|إباحي|صور فاضحة|\+18|شاهد قبل الحذف|لن تصدق)'
+)
+# عبارات استدراج التفاعل (Engagement bait) تُزال من النصوص
+_BAIT_PATTERN = re.compile(
+    r'(شارك(?:وا)?\s+(?:المنشور|الخبر)|اكتب(?:وا)?\s+(?:تم|كلمة)|علّق(?:وا)?\s+ب|'
+    r'لايك\s+و|منشن|اعمل(?:وا)?\s+لايك|تابع(?:ونا|وا)\s+ليصلكم)[^.!؟\n]*'
+)
+
+
+def is_policy_safe(news: Dict) -> bool:
+    """فحص سريع بلا ذكاء اصطناعي: يرفض العنف الصادم والإثارة والمحتوى الجنسي."""
+    text = f"{news.get('title', '')} {news.get('summary', '')}"
+    return not _UNSAFE_PATTERN.search(text)
+
+
+def source_name(url: str) -> str:
+    """اسم المصدر من الرابط (للإسناد في نص المنشور)."""
+    host = urlparse(url or '').netloc.lower()
+    host = re.sub(r'^(www\.|m\.|ar\.|arabic\.)', '', host)
+    return host
+
+
+_AI_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "safe": {"type": "boolean"},
+        "reason": {"type": "string"},
+        "headline": {"type": "string"},
+        "post_text": {"type": "string"},
+        "reel_script": {"type": "string"},
+    },
+    "required": ["safe", "reason", "headline", "post_text", "reel_script"],
+    "additionalProperties": False,
+}
+
+_AI_SYSTEM = """أنت محرر أخبار عراقي لصفحات فيسبوك تلتزم بسياسات تحقيق الربح من المحتوى في Meta.
+تستلم خبراً من مصدر إخباري، ومهمتك إنتاج محتوى أصلي من دون تغيير أي معلومة.
+
+القواعد:
+1. الدقة أولاً: لا تضف أي معلومة أو رقم أو اسم أو تفسير غير موجود في نص الخبر. لا تخمّن. لا تبالغ.
+2. safe = false إذا كان الخبر يحوي: عنفاً صادماً أو وصفاً دموياً تفصيلياً، انتحاراً، محتوى جنسياً، خطاب كراهية أو تحريضاً طائفياً، ادعاءات صحية أو علمية مضللة، أو إذا كان النص غير مفهوم أو ليس خبراً. اكتب السبب في reason. الأخبار السياسية والأمنية العادية (اعتقال، قصف، حادث) مسموحة إذا كانت بلا تفاصيل دموية.
+3. headline: عنوان جديد بصياغتك (فصحى مبسطة)، واضح وغير مضلل، بلا كلمة "عاجل" إلا إذا كان الخبر عاجلاً فعلاً، وبلا تهويل أو أسلوب "لن تصدق".
+4. post_text: من 2 إلى 4 جمل بصياغتك الخاصة (فصحى مبسطة) تلخص الخبر وتضيف سياقاً موجوداً في النص فقط. ممنوع نسخ جمل المصدر حرفياً. ممنوع عبارات استدراج التفاعل مثل "شارك" أو "اكتب تم" أو "علّق" أو "لايك".
+5. reel_script: نص يقرأه مذيع بصوته، باللهجة البغدادية العراقية الخالصة (مثل: هسه، اكو، ماكو، شنو، ليش، هواية، كلش، گالوا، صار، راح، اليوم، ويانا، دا، يعني)، بنبرة حماسية ومتشوقة، كأنك تحچي ويه جمهورك. ابدأ بجملة افتتاح قصيرة بغدادية تشد الانتباه (من دون كلمة عاجل إلا إذا الخبر عاجل فعلاً)، بعدين احچي الخبر كامل بكل معلوماته بالبغدادي، واختم بجملة ختام قصيرة بغدادية (من دون طلب لايك أو مشاركة). اكتب الحروف عربية عادية (استخدم ك أو ج بدل گ و چ حتى يلفظها المذيع الآلي صح)، والأرقام بالكلمات إذا قصيرة. الطول بين 80 و150 كلمة، ولا تتجاوز 900 حرف.
+أعد JSON فقط حسب المخطط."""
+
+_ai_client = None
+
+
+def _get_ai_client():
+    global _ai_client
+    if _ai_client is None:
+        import anthropic
+        _ai_client = anthropic.Anthropic(max_retries=2, timeout=90.0)
+    return _ai_client
+
+
+def ai_rewrite(news: Dict, body: str = '') -> Optional[Dict]:
+    """إعادة صياغة الخبر بـ Claude (مخزنة في قاعدة البيانات). None عند التعذر."""
+    if not AI_ENABLED:
+        return None
+    news_id = news.get('id')
+    if news.get('ai'):
+        return news['ai']
+    if news_id:
+        try:
+            conn = sqlite3.connect(DB_PATH)
+            row = conn.execute('SELECT ai_json FROM news WHERE id=?', (news_id,)).fetchone()
+            conn.close()
+            if row and row[0]:
+                news['ai'] = json.loads(row[0])
+                return news['ai']
+        except (sqlite3.Error, ValueError):
+            pass
+    if not body:
+        body = fetch_article_text(news.get('url', ''), news.get('title', ''), 2500) or ''
+    user = (f"المصدر: {source_name(news.get('url', ''))}\n"
+            f"العنوان: {news.get('title', '')}\n"
+            f"الملخص: {news.get('summary', '')}\n"
+            f"نص الخبر: {body[:3000]}")
+    try:
+        client = _get_ai_client()
+        resp = client.beta.messages.create(
+            model=AI_MODEL,
+            max_tokens=8000,
+            betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default",
+            system=_AI_SYSTEM,
+            output_config={"effort": AI_EFFORT, "format": {"type": "json_schema", "schema": _AI_SCHEMA}},
+            messages=[{"role": "user", "content": user}],
+        )
+        if resp.stop_reason == "refusal":
+            data = {"safe": False, "reason": "refusal", "headline": "", "post_text": "", "reel_script": ""}
+        elif resp.stop_reason == "max_tokens":
+            logger.warning("⚠️ رد الذكاء الاصطناعي اقتُطع (max_tokens)")
+            return None
+        else:
+            text = next((b.text for b in resp.content if b.type == "text"), '')
+            data = json.loads(text)
+    except Exception as e:
+        logger.warning(f"⚠️ تعذرت إعادة الصياغة بالذكاء الاصطناعي: {type(e).__name__}: {e}")
+        return None
+    for k in ('headline', 'post_text', 'reel_script'):
+        data[k] = _BAIT_PATTERN.sub('', data.get(k, '') or '').strip()
+    news['ai'] = data
+    if news_id:
+        try:
+            conn = sqlite3.connect(DB_PATH)
+            conn.execute('UPDATE news SET ai_json=? WHERE id=?',
+                         (json.dumps(data, ensure_ascii=False), news_id))
+            conn.commit()
+            conn.close()
+        except sqlite3.Error:
+            pass
+    return data
+
+
+def display_title(news: Dict) -> str:
+    """العنوان المعروض: المعاد صياغته إن وجد، وإلا الأصلي."""
+    return ((news.get('ai') or {}).get('headline') or news.get('title', '')).strip()
+
+
 def build_caption(news: Dict, page_config: Dict) -> str:
-    """نص المنشور: العنوان + ملخص قصير + وسوم."""
-    title = news.get('title', '').strip()
-    summary = news.get('summary', '').strip()
+    """نص المنشور: عنوان + نص (معاد صياغته إن توفر الذكاء الاصطناعي) + المصدر + وسوم."""
+    ai_data = news.get('ai') or {}
+    title = (ai_data.get('headline') or news.get('title', '')).strip()
+    summary = (ai_data.get('post_text') or news.get('summary', '')).strip()
+    summary = _BAIT_PATTERN.sub('', summary).strip()
     text = f"{title} {summary}"
     tags = ['#العراق']
     for kw in HASHTAG_KEYWORDS:
@@ -767,6 +926,9 @@ def build_caption(news: Dict, page_config: Dict) -> str:
     parts = [title]
     if summary:
         parts.append(summary)
+    src = source_name(news.get('url', ''))
+    if src:
+        parts.append(f"📰 المصدر: {src}")
     parts.append(' '.join(tags))
     return '\n\n'.join(parts)
 
@@ -1053,7 +1215,7 @@ def _draw_breaking_news_badge(draw, x: int, y: int, font, accent_color: tuple) -
 
     تعيد عرض الشارة عند الانتهاء.
     """
-    text_ar = ar("خبر عاجل")
+    text_ar = ar(BADGE_TEXT)
     padding_x, padding_y = 22, 10
     bbox = draw.textbbox((0, 0), text_ar, font=font)
     tw = bbox[2] - bbox[0]
@@ -1386,7 +1548,7 @@ def post_to_facebook(news: Dict, page_key: str) -> bool:
             logger.debug(f"لا يوجد توكن لـ {page_key}")
             return False
 
-        image = create_post_image(news['title'], news.get('image_url', ''), p)
+        image = create_post_image(display_title(news), news.get('image_url', ''), p)
 
         if image:
             img_bytes = io.BytesIO()
@@ -1556,7 +1718,7 @@ def _render_reel_layers(news: Dict, p: Dict, workdir: str) -> Optional[Dict]:
     # أسطر العنوان أولاً لحساب توسيط (الصورة + العنوان) عمودياً
     f_title = get_font(62)
     _probe = ImageDraw.Draw(Image.new('RGBA', (10, 10)))
-    lines = wrap_text(ar(news['title']), f_title, REEL_W - 140, _probe)
+    lines = wrap_text(ar(display_title(news)), f_title, REEL_W - 140, _probe)
     if len(lines) > 4:
         lines = lines[:4]
         lines[-1] = lines[-1][:28] + '...'
@@ -1702,7 +1864,10 @@ def fetch_article_text(url: str, title: str = '', max_chars: int = REEL_MAX_SPEE
 
 
 def build_reel_script(news: Dict) -> str:
-    """نص القراءة: افتتاحية عاجلة + العنوان + نص الخبر كاملاً (أو الملخص)."""
+    """نص القراءة باللهجة البغدادية: من Claude إن توفر، وإلا قالب بغدادي + نص الخبر."""
+    ai_data = news.get('ai') or ai_rewrite(news)
+    if ai_data and ai_data.get('reel_script'):
+        return ai_data['reel_script'][:REEL_MAX_SPEECH_CHARS + 300]
     title = news['title'].strip().rstrip('.')
     body = fetch_article_text(news.get('url', ''), title) or news.get('summary', '').strip()
     summary = news.get('summary', '').strip()
@@ -1711,11 +1876,12 @@ def build_reel_script(news: Dict) -> str:
     # لا نكرر العنوان إن كان المتن يبدأ به
     if body and _title_hash(body[:len(title)]) == _title_hash(title):
         body = body[len(title):].lstrip(' .،-:')
-    # افتتاحية وختام باللهجة العراقية، والخبر نفسه كما ورد (دقة المعلومة)
-    parts = ['عاجل! هسه وصلنا هذا الخبر!', title + '!']
+    body = _BAIT_PATTERN.sub('', body)
+    opener = 'عاجل! هسه وصلنا هذا الخبر!' if 'عاجل' in title else 'هلا بيكم! هسه وصلنا هذا الخبر!'
+    parts = [opener, title + '!']
     if body:
-        parts.append(body)
-    parts.append('تابعونا حتى يوصلكم كل جديد، أول بأول!')
+        parts.append('والتفاصيل، ' + body)
+    parts.append('هذا هو الخبر، وإحنا وياكم أول بأول!')
     return ' ... '.join(parts)
 
 
@@ -1904,6 +2070,10 @@ def maybe_post_reels(active_pages: List[str]) -> int:
             continue
         logger.info(f"🎬 صنع ريل لـ {key}: {news['title'][:50]}...")
         _mark_reel_done(news['id'], key)   # لا نعيد المحاولة بنفس الخبر إن فشل
+        ai_data = ai_rewrite(news)
+        if ai_data and not ai_data.get('safe', True):
+            logger.info(f"🚫 تخطي ريل غير مناسب للربح: {news['title'][:50]}")
+            continue
         with tempfile.TemporaryDirectory(prefix='reelout_') as tmp:
             video = os.path.join(tmp, 'reel.mp4')
             ok = create_reel_video(news, key, video) and \
@@ -2048,6 +2218,11 @@ def _post_news_to(news: Dict, pages: List[str]) -> List[str]:
     logger.info(f"📝 نشر على {', '.join(pages)}: {title_short}... "
                 f"(محاولة {news['retry_count'] + 1})")
     posted: List[str] = []
+    ai_data = ai_rewrite(news)
+    if ai_data and not ai_data.get('safe', True):
+        logger.info(f"🚫 تخطي خبر غير مناسب للربح ({ai_data.get('reason', '')[:60]}): {title_short}")
+        _skip_news(news['id'])
+        return posted
     if len(pages) == 1:
         if post_to_facebook(news, pages[0]):
             posted = pages[:]
