@@ -57,7 +57,8 @@ import shutil
 import subprocess
 import tempfile
 import json
-from datetime import datetime
+import uuid
+from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from typing import Optional, Dict, List, Tuple
@@ -331,6 +332,27 @@ PAGES_CONFIG: Dict[str, Dict] = {
         'accent':         (180,  40,  40),
     },
 }
+
+# =====================================================
+# Postiz (اختياري): النشر عبر Postiz بدل Graph API مباشرة
+# =====================================================
+# فعّله بمفتاح POSTIZ_API_KEY ومعرّف قناة فيسبوك في Postiz لكل صفحة:
+#   POSTIZ_SALSSAL, POSTIZ_CHAI, POSTIZ_TABOGA, POSTIZ_TEIN
+# (المعرّف من: postiz integrations:list). الصفحة بلا معرّف تبقى على Graph API.
+# الريلز تبقى على Graph API وتحتاج توكن الصفحة.
+POSTIZ_API_KEY = os.environ.get('POSTIZ_API_KEY', '').strip()
+POSTIZ_API_URL = (os.environ.get('POSTIZ_API_URL', '').strip()
+                  or 'https://api.postiz.com').rstrip('/')
+for _key, _cfg in PAGES_CONFIG.items():
+    _cfg['postiz_id'] = os.environ.get(f'POSTIZ_{_key.upper()}', '').strip()
+
+
+def uses_postiz(p: Dict) -> bool:
+    return bool(POSTIZ_API_KEY and p.get('postiz_id'))
+
+
+def page_enabled(p: Dict) -> bool:
+    return bool(p.get('token')) or uses_postiz(p)
 
 
 # =====================================================
@@ -1755,12 +1777,53 @@ def create_post_image(
 # =====================================================
 # النشر على فيسبوك
 # =====================================================
+def post_via_postiz(p: Dict, caption: str, img_bytes: Optional[io.BytesIO]) -> bool:
+    """نشر فوري على قناة فيسبوك في Postiz (رفع الصورة أولاً ثم إنشاء المنشور)."""
+    headers = {'Authorization': POSTIZ_API_KEY}
+    images = []
+    if img_bytes is not None:
+        r = requests.post(f'{POSTIZ_API_URL}/public/v1/upload', headers=headers,
+                          files={'file': ('post.jpg', img_bytes, 'image/jpeg')},
+                          timeout=FB_POST_TIMEOUT)
+        if r.status_code not in (200, 201) or not r.json().get('path'):
+            logger.warning(f"Postiz رفض رفع الصورة لـ {p['name']}: {r.status_code} - {r.text[:150]}")
+            return False
+        up = r.json()
+        images = [{'id': str(up.get('id') or uuid.uuid4().hex[:8]), 'path': up['path']}]
+    payload = {
+        'type': 'now',
+        'date': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.000Z'),
+        'shortLink': False,
+        'tags': [],
+        'posts': [{
+            'integration': {'id': p['postiz_id']},
+            'value': [{'content': caption, 'image': images}],
+            'settings': {'__type': 'facebook'},
+        }],
+    }
+    r = requests.post(f'{POSTIZ_API_URL}/public/v1/posts', json=payload,
+                      headers=headers, timeout=FB_POST_TIMEOUT)
+    if r.status_code in (200, 201):
+        return True
+    logger.warning(f"Postiz رفض النشر على {p['name']}: {r.status_code} - {r.text[:150]}")
+    return False
+
+
 def post_to_facebook(news: Dict, page_key: str) -> bool:
-    """نشر خبر على صفحة فيسبوك (JPEG محسّن)."""
+    """نشر خبر على صفحة فيسبوك (JPEG محسّن)، عبر Postiz إن كان مفعّلاً للصفحة."""
     try:
         p = PAGES_CONFIG[page_key]
         token = p['token']
         page_id = p['page_id']
+
+        if uses_postiz(p):
+            image = create_post_image(display_title(news), news.get('image_url', ''), p)
+            img_bytes = None
+            if image:
+                img_bytes = io.BytesIO()
+                image.save(img_bytes, format='JPEG', quality=IMAGE_QUALITY, optimize=True)
+                img_bytes.seek(0)
+            return post_via_postiz(p, build_caption(news, p), img_bytes)
 
         if not token:
             logger.debug(f"لا يوجد توكن لـ {page_key}")
@@ -1812,7 +1875,7 @@ def post_to_all_pages(news: Dict, pages: Optional[List[str]] = None) -> List[str
     """نشر على جميع الصفحات النشطة بالتوازي."""
     posted: List[str] = []
 
-    active_pages = pages or [k for k, v in PAGES_CONFIG.items() if v.get('token')]
+    active_pages = pages or [k for k, v in PAGES_CONFIG.items() if page_enabled(v)]
     if not active_pages:
         logger.error("❌ لا توجد صفحات بتوكنات صالحة!")
         return posted
@@ -2419,6 +2482,8 @@ def maybe_post_reels(active_pages: List[str]) -> int:
     for key in active_pages:
         if _shutdown_requested:
             break
+        if not PAGES_CONFIG[key].get('token'):
+            continue   # الريلز عبر Graph API فقط (تحتاج توكن الصفحة)
         if now - _reel_last_at(key) < REEL_INTERVAL_MINUTES * 60:
             continue
         if _reel_count_24h(key) >= REEL_DAILY_LIMIT:
@@ -2549,6 +2614,9 @@ def check_page_tokens(pages: List[str]) -> Tuple[List[str], List[str]]:
     invalid: List[str] = []
     for key in pages:
         p = PAGES_CONFIG[key]
+        if uses_postiz(p):
+            valid.append(key)   # النشر عبر Postiz: هو من يدير ربط الصفحة
+            continue
         try:
             resp = requests.get(
                 f"https://graph.facebook.com/{FB_GRAPH_VERSION}/{p['page_id']}",
@@ -2811,11 +2879,12 @@ def main() -> int:
         return 1
 
     # التحقق من توكنات الصفحات
-    active_pages = [k for k, v in PAGES_CONFIG.items() if v.get('token')]
+    active_pages = [k for k, v in PAGES_CONFIG.items() if page_enabled(v)]
     if not active_pages:
         logger.error("❌ لا توجد توكنات صالحة في متغيرات البيئة!")
         logger.error("   اضبط واحد على الأقل من:")
         logger.error("   PAGE_SALSSAL, PAGE_CHAI, PAGE_TABOGA, PAGE_TEIN")
+        logger.error("   أو POSTIZ_API_KEY مع POSTIZ_SALSSAL/POSTIZ_CHAI/...")
         return 1
     active_pages, expired_pages = check_page_tokens(active_pages)
     if expired_pages:

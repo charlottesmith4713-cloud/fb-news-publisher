@@ -54,6 +54,12 @@ jobs:
           PAGE_TABOGA: ${{ secrets.PAGE_TABOGA }}
           PAGE_TEIN: ${{ secrets.PAGE_TEIN }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          # اختياري: النشر عبر Postiz (معرّف قناة فيسبوك لكل صفحة من postiz integrations:list)
+          POSTIZ_API_KEY: ${{ secrets.POSTIZ_API_KEY }}
+          POSTIZ_SALSSAL: ${{ vars.POSTIZ_SALSSAL }}
+          POSTIZ_CHAI: ${{ vars.POSTIZ_CHAI }}
+          POSTIZ_TABOGA: ${{ vars.POSTIZ_TABOGA }}
+          POSTIZ_TEIN: ${{ vars.POSTIZ_TEIN }}
           NEWS_DB_PATH: news_cache.db
           ONCE_POST_GAP_SECONDS: '30'
         # حتى 5 أخبار مختلفة لكل صفحة في كل تشغيل بفاصل 30 ثانية بين الجولات
