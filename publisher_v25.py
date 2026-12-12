@@ -685,6 +685,53 @@ def _find_article_image(article_url: str) -> str:
     return ''
 
 
+# ===== الترند: ما يبحث عنه العراقيون الآن (Google Trends، مجاني بلا مفتاح) =====
+_trends_cache: Optional[List[str]] = None
+
+
+def get_trends() -> List[str]:
+    """مواضيع الترند في العراق (تُحدّث كل 30 دقيقة وتُخزن في قاعدة البيانات)."""
+    global _trends_cache
+    if _trends_cache is not None:
+        return _trends_cache
+    terms: List[str] = []
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        conn.execute('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)')
+        row = conn.execute("SELECT v FROM kv WHERE k='trends'").fetchone()
+        if row:
+            data = json.loads(row[0])
+            if time.time() - data.get('at', 0) < 1800:
+                terms = data.get('terms', [])
+        if not terms:
+            r = requests.get('https://trends.google.com/trending/rss?geo=IQ',
+                             headers=REQUEST_HEADERS, timeout=REQUEST_TIMEOUT)
+            if r.status_code == 200:
+                terms = [e.title.strip() for e in feedparser.parse(r.content).entries
+                         if e.get('title')][:20]
+                conn.execute('INSERT OR REPLACE INTO kv VALUES (?, ?)',
+                             ('trends', json.dumps({'at': time.time(), 'terms': terms},
+                                                   ensure_ascii=False)))
+                conn.commit()
+                if terms:
+                    logger.info(f"🔥 ترند العراق: {' | '.join(terms[:6])}")
+        conn.close()
+    except Exception as e:
+        logger.debug(f"تعذر جلب الترند: {e}")
+    _trends_cache = terms
+    return terms
+
+
+def trend_match(text: str) -> str:
+    """الترند الذي يطابقه النص (كل كلماته المهمة موجودة)، أو ''."""
+    words = _key_words(text)
+    for term in get_trends():
+        tw = _key_words(term)
+        if len(tw) >= 2 and tw <= words:   # كلمتان على الأقل حتى لا تطابق "مباشر" كل شيء
+            return term
+    return ''
+
+
 def get_unposted() -> Optional[Dict]:
     """جلب أول خبر لم يُنشر (ولم يتجاوز عدد المحاولات).
 
@@ -701,11 +748,13 @@ def get_unposted() -> Optional[Dict]:
                 WHERE posted=0 AND retry_count < ?
                   AND saved_at >= datetime('now', '-24 hours')
                 ORDER BY id DESC
-                LIMIT 1
+                LIMIT 80
             ''', (MAX_RETRIES_PER_NEWS,))
-            row = c.fetchone()
-            if not row:
+            rows = c.fetchall()
+            if not rows:
                 break
+            # الأولوية للخبر المطابق لما يبحث عنه العراقيون الآن (Google Trends)
+            row = next((r for r in rows if trend_match(r[1] + ' ' + (r[5] or ''))), rows[0])
             news = {
                 'id': row[0],
                 'title': row[1],
@@ -1094,6 +1143,9 @@ def build_caption(news: Dict, page_config: Dict) -> str:
     for kw in HASHTAG_KEYWORDS:
         if kw in text and len(tags) < 4:
             tags.append('#' + kw.replace(' ', '_'))
+    trend = trend_match(f"{news.get('title', '')} {news.get('summary', '')}")
+    if trend:
+        tags.insert(1, '#' + re.sub(r'\s+', '_', trend.strip()))
     if page_config.get('name'):
         tags.append('#' + page_config['name'].replace(' ', '_'))
     hook = (ai_data.get('hook') or make_hook(news)).strip()
@@ -1121,6 +1173,9 @@ def build_reel_caption(news: Dict, page_config: Dict) -> str:
             tags.append('#' + kw.replace(' ', '_'))
     if page_config.get('name'):
         tags.append('#' + page_config['name'].replace(' ', '_'))
+    trend = trend_match(f"{news.get('title', '')} {news.get('summary', '')}")
+    if trend:
+        tags.insert(1, '#' + re.sub(r'\s+', '_', trend.strip()))
     tags.append('#ريلز')
     src = source_name(news.get('url', ''))
     text = f"{hook} 👇\n{title}" + (f"\n📰 {src}" if src else '')
