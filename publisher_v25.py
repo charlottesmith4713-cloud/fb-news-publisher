@@ -2020,6 +2020,16 @@ def _pick_reel_news(page_key: str) -> Optional[Dict]:
             ORDER BY id DESC
             LIMIT 1
         ''', (f'%,{page_key},%', f'%,{page_key},%')).fetchone()
+        if not row:
+            # لا خبر حديث على هذه الصفحة: أحدث خبر منشور لم يتحول لريل على أي صفحة
+            row = conn.execute('''
+                SELECT id, title, url, image_url, summary
+                FROM news
+                WHERE posted=1 AND IFNULL(reel_pages, '') = ''
+                  AND posted_at >= datetime('now', '-6 hours')
+                ORDER BY id DESC
+                LIMIT 1
+            ''').fetchone()
         conn.close()
         if row:
             return {'id': row[0], 'title': row[1], 'url': row[2] or '',
@@ -2725,6 +2735,21 @@ def _post_news_to(news: Dict, pages: List[str]) -> List[str]:
     return posted
 
 
+def _fair_order(pages: List[str]) -> List[str]:
+    """الصفحة الأقل نشراً في آخر 24 ساعة أولاً، حتى لا تستأثر الأولى بالأخبار القليلة."""
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        counts = {}
+        for pg in pages:
+            counts[pg] = conn.execute(
+                "SELECT COUNT(*) FROM news WHERE posted=1 AND posted_at >= datetime('now', '-24 hours') "
+                "AND (',' || IFNULL(posted_page, '') || ',') LIKE ?", (f'%,{pg},%',)).fetchone()[0]
+        conn.close()
+        return sorted(pages, key=lambda pg: counts[pg])
+    except sqlite3.Error:
+        return list(pages)
+
+
 def publish_round(active_pages: List[str], page_order: Optional[List[str]] = None) -> Tuple[int, int, bool]:
     """جولة نشر واحدة.
 
@@ -2742,7 +2767,7 @@ def publish_round(active_pages: List[str], page_order: Optional[List[str]] = Non
             failed += 1
         return ok, failed, False
 
-    for page in (page_order or active_pages):
+    for page in (page_order or _fair_order(active_pages)):
         if _shutdown_requested:
             break
         news = get_unposted()
