@@ -60,6 +60,9 @@ jobs:
           POSTIZ_CHAI: ${{ vars.POSTIZ_CHAI }}
           POSTIZ_TABOGA: ${{ vars.POSTIZ_TABOGA }}
           POSTIZ_TEIN: ${{ vars.POSTIZ_TEIN }}
+          # قناة تلگرام: كل خبر ينتشر على فيسبوك ينرسل للقناة هم (البوت لازم مشرف بالقناة)
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHANNEL: ${{ vars.TELEGRAM_CHANNEL }}
           NEWS_DB_PATH: news_cache.db
           ONCE_POST_GAP_SECONDS: '30'
         # حتى 5 أخبار مختلفة لكل صفحة في كل تشغيل بفاصل 30 ثانية بين الجولات

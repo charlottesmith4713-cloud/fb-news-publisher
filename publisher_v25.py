@@ -560,7 +560,7 @@ def init_db() -> bool:
 
         # ترقية قواعد البيانات القديمة: أعمدة الملخص والصفحة التي نُشر عليها الخبر
         existing = {row[1] for row in c.execute('PRAGMA table_info(news)')}
-        for col in ('summary', 'posted_page', 'reel_pages', 'ai_json'):
+        for col in ('summary', 'posted_page', 'reel_pages', 'ai_json', 'tg_sent'):
             if col not in existing:
                 c.execute(f'ALTER TABLE news ADD COLUMN {col} TEXT')
 
@@ -2706,6 +2706,95 @@ def check_page_tokens(pages: List[str]) -> Tuple[List[str], List[str]]:
     return valid, invalid
 
 
+# =====================================================
+# قناة تلگرام (اختياري): كل خبر ينتشر على فيسبوك ينرسل للقناة هم
+# =====================================================
+# فعّلها بسر TELEGRAM_BOT_TOKEN (من @BotFather) والبوت لازم يكون مشرف بالقناة.
+# TELEGRAM_CHANNEL = معرّف القناة (افتراضياً @maxpro511).
+TELEGRAM_BOT_TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN', '').strip()
+TELEGRAM_CHANNEL = os.environ.get('TELEGRAM_CHANNEL', '').strip() or '@maxpro511'
+TELEGRAM_MAX_PER_RUN = _env_int('TELEGRAM_MAX_PER_RUN', 8)
+TG_CONFIG: Dict = {
+    'name': os.environ.get('TELEGRAM_NAME', '').strip() or 'اخبار العراق العاجلة',
+    'logo_letter': 'ع',
+    'bar_grad_start': (170,  20,  30),
+    'bar_grad_end':   ( 90,   8,  14),
+    'bar_text':       (255, 255, 255),
+    'border1':        (220,  45,  55),
+    'border2':        (120,  15,  20),
+    'glow':           (255, 120, 120),
+    'overlay_color':  ( 10,   0,   0),
+    'deco_color':     (255,  90,  90),
+    'accent':         (200,  30,  40),
+}
+
+
+def telegram_enabled() -> bool:
+    return bool(TELEGRAM_BOT_TOKEN and TELEGRAM_CHANNEL)
+
+
+def post_to_telegram(news: Dict) -> bool:
+    """إرسال خبر للقناة: صورة بتصميم القناة + نص (التعليق بحد 1024 حرف حسب تلگرام)."""
+    api = f'https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}'
+    caption = build_caption(news, TG_CONFIG)
+    try:
+        image = create_post_image(display_title(news), news.get('image_url', ''), TG_CONFIG)
+        if image:
+            buf = io.BytesIO()
+            image.save(buf, format='JPEG', quality=IMAGE_QUALITY, optimize=True)
+            buf.seek(0)
+            short = caption if len(caption) <= 1024 else caption[:1020].rsplit(' ', 1)[0] + ' …'
+            r = requests.post(f'{api}/sendPhoto', data={'chat_id': TELEGRAM_CHANNEL, 'caption': short},
+                              files={'photo': ('news.jpg', buf, 'image/jpeg')}, timeout=FB_POST_TIMEOUT)
+        else:
+            r = requests.post(f'{api}/sendMessage', data={'chat_id': TELEGRAM_CHANNEL, 'text': caption[:4000],
+                              'disable_web_page_preview': 'true'}, timeout=FB_POST_TIMEOUT)
+        if r.status_code == 200 and r.json().get('ok'):
+            return True
+        logger.warning(f"تلگرام رفض الإرسال: {r.status_code} - {r.text[:200]}")
+        if r.status_code == 429:
+            time.sleep(min(30, int((r.json().get('parameters') or {}).get('retry_after', 5))))
+    except Exception as e:
+        logger.warning(f"خطأ بإرسال تلگرام: {e}")
+    return False
+
+
+def telegram_round() -> int:
+    """يرسل للقناة الأخبار اللي انتشرت على فيسبوك آخر 3 ساعات وبعدها ما انرسلت."""
+    if not telegram_enabled():
+        return 0
+    sent = 0
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        rows = conn.execute(
+            "SELECT id, title, url, image_url, retry_count, summary, ai_json FROM news "
+            "WHERE posted=1 AND IFNULL(tg_sent,'')='' AND posted_at >= datetime('now','-3 hours') "
+            "ORDER BY id ASC LIMIT ?", (TELEGRAM_MAX_PER_RUN,)).fetchall()
+        for row in rows:
+            if _shutdown_requested:
+                break
+            news = {'id': row[0], 'title': row[1], 'url': row[2] or '', 'image_url': row[3] or '',
+                    'retry_count': row[4], 'summary': row[5] or ''}
+            if row[6]:
+                try:
+                    news['ai'] = json.loads(row[6])
+                except ValueError:
+                    pass
+            ok = post_to_telegram(news)
+            # ينعلّم حتى لو فشل مرتين، حتى ما يعلگ ويكرر نفس الخبر
+            conn.execute("UPDATE news SET tg_sent=? WHERE id=?", ('1' if ok else 'fail', news['id']))
+            conn.commit()
+            if ok:
+                sent += 1
+                time.sleep(3)
+        conn.close()
+    except sqlite3.Error as e:
+        logger.warning(f"خطأ قاعدة بيانات بتلگرام: {e}")
+    if sent:
+        logger.info(f"📨 تلگرام: انرسل {sent} خبر إلى {TELEGRAM_CHANNEL}")
+    return sent
+
+
 def _post_news_to(news: Dict, pages: List[str]) -> List[str]:
     """نشر خبر واحد على صفحات محددة وتحديث قاعدة البيانات."""
     title_short = news['title'][:50]
@@ -2817,6 +2906,12 @@ def _once_mode(max_posts: int, active_pages: List[str]) -> int:
         if ok == 0 and failed > 0:
             logger.warning("⚠️ فشل النشر في هذه الجولة، التوقف حتى التشغيل القادم")
             break
+
+    if not _shutdown_requested:
+        try:
+            telegram_round()
+        except Exception as e:
+            logger.warning(f"خطأ في تلگرام: {e}")
 
     reel_count = 0
     if not _shutdown_requested:
